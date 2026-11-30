@@ -12,11 +12,7 @@
 #include <cudf/detail/utilities/cuda.cuh>
 
 #include <cooperative_groups.h>
-#include <cooperative_groups/scan.h>
-#include <cub/warp/warp_exchange.cuh>
-#include <cuda/annotated_ptr>
-#include <cuda/memory>
-#include <cuda/pipeline>
+#include <cub/warp/warp_scan.cuh>
 #include <cuda/std/algorithm.lower_bound.h>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
@@ -39,6 +35,8 @@ constexpr int delta_nz_buf_size = 4 * delta_max_batch_size;
 
 // One warp decodes and writes each mapped page.
 constexpr int32_t decode_delta_binary_with_nz_map_block_size = cudf::detail::warp_size;
+// Resident page warps per SM the register budget must allow
+constexpr int32_t decode_delta_binary_with_nz_map_min_blocks = 32;
 
 // DELTA_BYTE_ARRAY encoding (incremental encoding or front compression), is used for BYTE_ARRAY
 // columns. For each element in a sequence of strings, a prefix length from the preceding string
@@ -556,506 +554,266 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
 }
 
 /**
- * @brief Warp-wide, register-resident DELTA_BINARY_PACKED decoder used by
- * `decode_delta_binary_kernel_with_nz_map`.
+ * @brief Warp-wide DELTA_BINARY_PACKED decoder used by `decode_delta_binary_kernel_with_nz_map`.
  *
- * One warp decodes one page in tiles of 128 values, four adjacent values per lane. Every lane runs
- * the same warp-uniform walk over blocks, mini-blocks and 32-value passes in registers, so the tile
- * descriptors need no single-lane parsing and no exchange through shared memory, and the running
- * sum stays in a register. Each lane loads the packed bits of its four values with aligned 8-byte
- * loads, one tile ahead of decoding. The reader pads page buffers to a multiple of 8 bytes, so an
- * aligned word holding at least one in-bounds byte cannot leave the allocation; bytes past the end
- * of the page read as zero, matching the bounded byte loads of `delta_binary_decoder`. Page data is
- * prefetched into L2 ahead of the read position.
+ * One warp decodes one page in 32-value passes. Lane `i` decodes value `i` of every pass, so the
+ * stores of a pass are contiguous. Blocks of four 32- or 64-value mini-blocks take a fast path:
+ * each lane issues all of its payload loads for the block before the warp scans. Every other block
+ * is decoded one pass at a time with the checks of `delta_binary_decoder`. While a block decodes,
+ * the warp loads the next one into L1.
  */
-namespace nz_register_delta {
+namespace nz_lean_delta {
 
 using warp_tile = cg::thread_block_tile<cudf::detail::warp_size>;
 
-constexpr uint32_t warp_lanes     = cudf::detail::warp_size;
-constexpr uint32_t items_per_lane = 4;
-constexpr uint32_t tile_size      = items_per_lane * warp_lanes;
-// Lanes sharing one 32-value pass of a tile
-constexpr uint32_t lanes_per_pass = warp_lanes / items_per_lane;
-constexpr uint32_t byte_bits      = 8;
+constexpr uint32_t warp_lanes = cudf::detail::warp_size;
+constexpr uint32_t byte_bits  = 8;
 // Bytes of packed data in one 32-value pass per bit of width
 constexpr uint32_t pass_bytes_per_bit = warp_lanes / byte_bits;
-constexpr uint32_t word_bytes         = sizeof(uint64_t);
-constexpr uint32_t word_bits          = word_bytes * byte_bits;
-// Aligned words covering one lane's values: a start offset below one word plus four values of at
-// most one word each
-constexpr uint32_t words_per_lane = items_per_lane + 1;
-// A zigzag ULEB128 encoding of a 64-bit value takes at most 10 bytes
-constexpr uint32_t max_varint_bytes = 10;
-// Block header bytes decoded from the staged words: the minimum delta and the bit widths
-constexpr uint32_t header_bytes = 2 * word_bytes;
-// Aligned words covering `header_bytes` from any start address
-constexpr uint32_t header_words = header_bytes / word_bytes + 1;
-// Bit widths that fit in one word
-constexpr uint32_t max_packed_widths = word_bytes;
-constexpr uint32_t cache_line_bytes  = 128;
-// Bytes prefetched into L2 per burst; the next burst is issued once the read position is within
-// half a window of the prefetched end
-constexpr uint32_t prefetch_window = 4'096;
-static_assert(prefetch_window % (cache_line_bytes * warp_lanes) == 0,
-              "Each lane prefetches the same number of cache lines per burst");
+// Mini-blocks per block on the fast path
+constexpr uint32_t fast_mini_blocks = 4;
+// L1 allocates 32-byte sectors
+constexpr uint32_t sector_bytes = 32;
 // Null gaps of at most this many rows are zero-filled by the lane that owns the value after them;
 // longer ones are filled by the whole warp
 constexpr int32_t short_gap_rows = 8;
 
-using exchange_type = cub::WarpExchange<uint64_t, items_per_lane, warp_lanes>;
+/**
+ * @brief Gathers the seven-bit groups of the four ULEB128 bytes in `x` into 28 bits.
+ */
+__device__ __forceinline__ uint32_t gather_varint_bytes(uint32_t x)
+{
+  return (x & 0x7fu) | ((x >> 1) & 0x3f80u) | ((x >> 2) & 0x1f'c000u) | ((x >> 3) & 0xfe0'0000u);
+}
 
 /**
- * @brief Returns `w[i]` for an index known to be below `K`.
+ * @brief Returns the low `n` (at most 4) bytes of `x`.
+ */
+__device__ __forceinline__ uint32_t low_bytes(uint32_t x, uint32_t n)
+{
+  return x & __funnelshift_lc(~0u, 0u, byte_bits * n);
+}
+
+/**
+ * @brief Minimum delta and bit widths of a block of four mini-blocks.
+ */
+struct block_header {
+  uint64_t min_delta;
+  uint32_t widths;  ///< Bit width of mini-block `m` in byte `m`
+  uint32_t bytes;   ///< Length of the header
+};
+
+/**
+ * @brief Parses the header at `p` of a block of four mini-blocks, a minimum delta of at most eight
+ * bytes followed by the bit widths, from the 16 bytes at the aligned word at or below `p`.
  *
- * Selecting through a chain of conditional moves keeps `w` in registers; a dynamic index would
- * place it in local memory.
+ * Returns false for a longer minimum delta, or when those 16 bytes reach past `end`.
  */
-template <uint32_t K, uint32_t N>
-__device__ __forceinline__ uint64_t select_word(uint64_t const (&w)[N], uint32_t i)
+__device__ __forceinline__ bool read_block_header(uint8_t const* p,
+                                                  uint8_t const* end,
+                                                  block_header& h)
 {
-  static_assert(K >= 1 && K <= N, "The index bound must lie within the array");
-  uint64_t result = w[0];
-#pragma unroll
-  for (uint32_t k = 1; k < K; ++k) {
-    result = i == k ? w[k] : result;
-  }
-  return result;
+  auto const at         = reinterpret_cast<uintptr_t>(p);
+  auto const* const src = reinterpret_cast<uint32_t const*>(at & ~uintptr_t{3});
+  if (reinterpret_cast<uintptr_t>(src + 4) > reinterpret_cast<uintptr_t>(end)) { return false; }
+  auto const shift  = static_cast<uint32_t>(at % 4) * byte_bits;
+  uint32_t const u1 = __ldg(src + 1);
+  uint32_t const u2 = __ldg(src + 2);
+  // Header bytes 0-3, 4-7 and 8-11
+  uint32_t const b0 = __funnelshift_r(__ldg(src), u1, shift);
+  uint32_t const b1 = __funnelshift_r(u1, u2, shift);
+  uint32_t const b2 = __funnelshift_r(u2, __ldg(src + 3), shift);
+  // The varint ends at the first byte without the continuation bit.
+  constexpr uint32_t continuation = 0x8080'8080u;
+  uint32_t const stop0            = ~b0 & continuation;
+  uint32_t const stop1            = ~b1 & continuation;
+  if (stop0 == 0 and stop1 == 0) { return false; }
+  uint32_t const len = stop0 != 0 ? __ffs(stop0) / byte_bits : 4 + __ffs(stop1) / byte_bits;
+  uint64_t varint    = gather_varint_bytes(low_bytes(b0, len));
+  if (len > 4) { varint |= uint64_t{gather_varint_bytes(low_bytes(b1, len - 4))} << 28; }
+  h.min_delta = static_cast<uint64_t>(zigzag_decode(varint));
+  // The bit widths follow the varint.
+  h.widths = len <= 4 ? __funnelshift_rc(b0, b1, byte_bits * len)
+                      : __funnelshift_rc(b1, b2, byte_bits * (len - 4));
+  h.bytes  = len + fast_mini_blocks;
+  return true;
 }
 
 /**
- * @brief Returns the 64 bits starting at bit `shift` (< 64) of the 128-bit value `hi:lo`.
- */
-__device__ __forceinline__ uint64_t extract64(uint64_t lo, uint64_t hi, uint32_t shift)
-{
-  bool const upper = shift >= 32;
-  uint32_t const a = upper ? static_cast<uint32_t>(lo >> 32) : static_cast<uint32_t>(lo);
-  uint32_t const b = upper ? static_cast<uint32_t>(hi) : static_cast<uint32_t>(lo >> 32);
-  uint32_t const c = upper ? static_cast<uint32_t>(hi >> 32) : static_cast<uint32_t>(hi);
-  return (static_cast<uint64_t>(__funnelshift_r(b, c, shift)) << 32) | __funnelshift_r(a, b, shift);
-}
-
-/**
- * @brief Returns the number of bytes up to and including the lowest byte of `stop` whose top bit is
- * set.
+ * @brief Loads page data into L1 ahead of its decode, one word per 32-byte sector and 32 sectors
+ * at a time, so that the payload loads hit L1.
  *
- * `stop` must be nonzero and have only the top bit of each byte set. The lowest set bit, 8k+7 for
- * byte k, has a bit width of 8(k+1).
+ * ptxas removes loads whose values reach no side effect, so each lane stores the word of one burst
+ * to shared memory when it issues the next, long after the word has arrived.
  */
-__device__ __forceinline__ uint32_t stop_byte_count(uint64_t stop)
-{
-  return static_cast<uint32_t>(cuda::std::bit_width(stop & (0 - stop))) / byte_bits;
-}
-
-__device__ __forceinline__ uintptr_t aligned_word(uint8_t const* p)
-{
-  return reinterpret_cast<uintptr_t>(cuda::align_down(p, word_bytes));
-}
-
-/**
- * @brief Returns `w` with the bytes at or past `end` cleared, for the word at address `word`.
- */
-__device__ __forceinline__ uint64_t clear_past_end(uint64_t w, uintptr_t word, uintptr_t end)
-{
-  if (word >= end) { return 0; }
-  if (word + word_bytes > end) { w &= (uint64_t{1} << (byte_bits * (end - word))) - 1; }
-  return w;
-}
-
-/**
- * @brief Warp-uniform walker over the blocks, mini-blocks and 32-value passes of a page.
- *
- * Block headers are staged one block ahead: on entering block k the walker computes where block
- * k+1 starts and copies the words holding its header into shared memory asynchronously. Entering
- * block k+1 then decodes the minimum delta and the bit widths from those words in registers, which
- * keeps the chain of dependent byte loads through each header off the critical path. Headers that
- * were not staged, or whose minimum delta and bit widths together exceed the 16 bytes decoded from
- * the staged words (always when there are more than 8 mini-blocks), are parsed from global memory
- * instead.
- */
-struct walker {
-  uint8_t const* end;
-  uint64_t* staged;  ///< `header_words` words of shared memory
-  uint32_t mini_block_count;
-  uint32_t passes_per_mb;
-  uint8_t const* mb_start  = nullptr;  ///< Packed data of the current mini-block
-  uint8_t const* widths    = nullptr;  ///< Bit widths of the current block, when not `packed`
-  uint8_t const* staged_at = nullptr;  ///< Block start described by the staged header words
-  cuda::pipeline<cuda::thread_scope_thread> pipe = cuda::make_pipeline();
-  zigzag128_t min_delta                          = 0;
-  uint64_t packed_widths = 0;  ///< Bit widths of the current block, one byte each, when `packed`
-  uint32_t mb            = 0;
-  uint32_t pass          = 0;
-  uint32_t bits          = 0;
-  bool packed            = false;
-  bool error             = false;
-
-  [[nodiscard]] __device__ __forceinline__ uint32_t width(uint32_t m) const
-  {
-    if (packed) { return static_cast<uint32_t>(packed_widths >> (byte_bits * m)) & 0xffu; }
-    return widths + m < end ? widths[m] : 0u;
-  }
-
-  // Bytes of packed data in a mini-block of bit width `w`
-  [[nodiscard]] __device__ __forceinline__ size_t mb_bytes(uint32_t w) const
-  {
-    return static_cast<size_t>(w) * passes_per_mb * pass_bytes_per_bit;
-  }
+struct l1_toucher {
+  volatile uint32_t* sink;  ///< This lane's word of shared memory
+  uintptr_t end;            ///< End of the page data
+  uintptr_t touched;        ///< Page data below this sector boundary has been touched
+  uint32_t value = 0;       ///< This lane's word of the last burst
 
   /**
-   * @brief Enters mini-block `m`, which holds values.
-   *
-   * Like `delta_binary_decoder::check_mini_block`, flags an error when the mini-block is wider than
-   * 64 bits or its packed values run past the end of the page. A block whose bit-width array runs
-   * past the end leaves `mb_start` past the end too, so it fails the same check.
+   * @brief Touches the 32 sectors from `from`, or from the first sector not yet touched, unless the
+   * `bytes` bytes from `from` have been touched. Pages are below 2 GiB.
    */
-  __device__ __forceinline__ void set_bits(uint32_t m)
+  __device__ __forceinline__ void ahead(uintptr_t from, int32_t bytes, uint32_t lane)
   {
-    bits = width(m);
-    if (bits > word_bits ||
-        reinterpret_cast<uintptr_t>(mb_start) + mb_bytes(bits) > reinterpret_cast<uintptr_t>(end)) {
-      error = true;
-      bits  = 0;
-    }
-  }
-
-  __device__ __forceinline__ void wait_staged() { cuda::pipeline_consumer_wait_prior<0>(pipe); }
-
-  /**
-   * @brief Starts copying the aligned words covering [at, at + header_bytes) into `staged`.
-   *
-   * Words wholly past the end of the page are not copied; `enter_block` reads them as zero.
-   */
-  __device__ __forceinline__ void stage_header(uint8_t const* at, warp_tile const& warp)
-  {
-    wait_staged();  // no copy may still target `staged`
-    warp.sync();    // every lane has read the previous header
-    staged_at       = at;
-    auto const lane = warp.thread_rank();
-    auto const word = aligned_word(at) + word_bytes * lane;
-    pipe.producer_acquire();
-    if (lane < header_words && word < reinterpret_cast<uintptr_t>(end)) {
-      // Lets `memcpy_async` select the global-to-shared copy at compile time instead of checking
-      // both address spaces at run time.
-      __builtin_assume(__isShared(staged + lane));
-      __builtin_assume(__isGlobal(reinterpret_cast<void const*>(word)));
-      cuda::memcpy_async(staged + lane,
-                         reinterpret_cast<uint64_t const*>(word),
-                         cuda::aligned_size_t<word_bytes>{word_bytes},
-                         pipe);
-    }
-    pipe.producer_commit();
-  }
-
-  /**
-   * @brief Parses the header of the block starting at `p` and stages the next block's header.
-   */
-  __device__ __forceinline__ void enter_block(uint8_t const* p, warp_tile const& warp)
-  {
-    bool const from_staged = staged_at == p;
-    uint32_t len           = 0;
-    uint64_t lo            = 0;
-    uint64_t hi            = 0;
-    if (from_staged) {
-      wait_staged();
-      warp.sync();
-      auto const aligned  = aligned_word(p);
-      auto const page_end = reinterpret_cast<uintptr_t>(end);
-      uint64_t w[header_words];
-      for (uint32_t i = 0; i < header_words; ++i) {
-        auto const word = aligned + word_bytes * i;
-        // `clear_past_end` also checks `word < page_end`; repeating it here gives faster code.
-        w[i] = word < page_end ? clear_past_end(staged[i], word, page_end) : 0;
-      }
-      // The `header_bytes` bytes starting at p; bytes past the end of the page read as zero, like
-      // the bounded byte loads of the fallback.
-      auto const shift =
-        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p) - aligned) * byte_bits;
-      lo = extract64(w[0], w[1], shift);
-      hi = extract64(w[1], w[2], shift);
-      // The varint ends at the first byte without the continuation bit.
-      constexpr uint64_t continuation_bits = 0x8080'8080'8080'8080ull;
-      uint64_t const stop_lo               = ~lo & continuation_bits;
-      uint64_t const stop_hi               = ~hi & continuation_bits;
-      len                                  = stop_lo != 0
-                                               ? stop_byte_count(stop_lo)
-                                               : (stop_hi != 0 ? word_bytes + stop_byte_count(stop_hi) : header_bytes + 1);
-    }
-    bool const fits = from_staged && mini_block_count <= max_packed_widths &&
-                      len <= max_varint_bytes && len + mini_block_count <= header_bytes;
-    if (fits) {
-      uint64_t v = 0;
-      for (uint32_t i = 0; i < max_varint_bytes; ++i) {
-        uint64_t const byte =
-          (i < word_bytes ? lo >> (byte_bits * i) : hi >> (byte_bits * (i - word_bytes))) & 0x7f;
-        if (i < len) { v |= byte << (7 * i); }
-      }
-      min_delta = zigzag_decode(v);
-      // The bit widths are the bytes following the varint; 1 <= len <= 10.
-      uint64_t const widths_lo = len < word_bytes ? lo >> (byte_bits * len) : 0;
-      uint64_t const widths_hi = len < word_bytes ? hi << (word_bits - byte_bits * len)
-                                                  : hi >> (byte_bits * (len - word_bytes));
-      packed_widths            = widths_lo | widths_hi;
-      if (mini_block_count < max_packed_widths) {
-        packed_widths &= (uint64_t{1} << (byte_bits * mini_block_count)) - 1;
-      }
-      packed   = true;
-      mb_start = p + len + mini_block_count;
-    } else {
-      min_delta = get_zz128(p, end);
-      widths    = p;
-      packed    = false;
-      mb_start  = p + mini_block_count;
-    }
-    mb   = 0;
-    pass = 0;
-    set_bits(0);
-
-    // Stage the header of the following block.
-    uint32_t width_sum = 0;
-    if (packed) {
-      // Byte-wise sums of the two halves of the packed widths
-      width_sum = __dp4a(static_cast<uint32_t>(packed_widths), 0x0101'0101u, 0u);
-      width_sum = __dp4a(static_cast<uint32_t>(packed_widths >> 32), 0x0101'0101u, width_sum);
-    } else {
-      for (uint32_t m = 0; m < mini_block_count; ++m) {
-        width_sum += width(m);
-      }
-    }
-    auto const* next = mb_start + mb_bytes(width_sum);
-    if (next >= mb_start && next < end) {
-      stage_header(next, warp);
-    } else {
-      staged_at = nullptr;
-    }
-  }
-
-  __device__ __forceinline__ void advance(warp_tile const& warp)
-  {
-    if (++pass == passes_per_mb) {
-      pass = 0;
-      mb_start += mb_bytes(bits);
-      if (++mb == mini_block_count) {
-        enter_block(mb_start, warp);
-      } else {
-        set_bits(mb);
-      }
-    }
-  }
-
-  [[nodiscard]] __device__ __forceinline__ uint8_t const* pass_start() const
-  {
-    return mb_start + pass * bits * pass_bytes_per_bit;
+    if (static_cast<int32_t>(touched - from) >= bytes) { return; }
+    *sink             = value;
+    touched           = cuda::std::max(touched, from & ~uintptr_t{sector_bytes - 1});
+    auto const sector = touched + lane * sector_bytes;
+    if (sector < end) { value = __ldg(reinterpret_cast<uint32_t const*>(sector)); }
+    touched += warp_lanes * sector_bytes;
   }
 };
 
 /**
- * @brief Packed input of one lane for one tile.
+ * @brief Warp-wide inclusive sum.
  */
-struct tile_input {
-  uint64_t words[words_per_lane];  ///< Aligned words covering this lane's bits
-  zigzag128_t min_delta;
-  uint32_t bits;
-  uint32_t shift;  ///< Bit offset of the lane's first value within `words[0]`
-};
+template <typename T>
+__device__ __forceinline__ T inclusive_sum(T x)
+{
+  // The shuffle-based warp scan uses no temporary storage.
+  typename cub::WarpScan<T>::TempStorage unused;
+  cub::WarpScan<T>(unused).InclusiveSum(x, x);
+  return x;
+}
 
 /**
- * @brief Walks the (up to) four passes of the tile at the walker's position and loads this lane's
- * packed input.
+ * @brief Returns the `w`-bit (<= 64) value `lane` of the pass packed at `q`.
  *
- * Leaves the walker at the first pass of the following tile when there is one.
+ * Loads only the aligned 4-byte words holding bits of the value.
  */
-__device__ __forceinline__ tile_input load_tile(walker& wk,
-                                                uint32_t remaining,
-                                                warp_tile const& warp)
+__device__ __forceinline__ uint64_t unpack64(uint8_t const* q, uint32_t w, uint32_t lane)
 {
-  uint32_t const lane    = warp.thread_rank();
-  uint32_t const my_pass = lane / lanes_per_pass;
-  uint8_t const* start   = wk.pass_start();
-  uint32_t bits          = wk.bits;
-  zigzag128_t min_delta  = wk.min_delta;
+  auto const addr    = reinterpret_cast<uintptr_t>(q);
+  uint32_t const bit = static_cast<uint32_t>(addr % 4) * byte_bits + lane * w;
+  auto const* const words =
+    reinterpret_cast<uint32_t const*>(addr & ~uintptr_t{3}) + bit / 32;
+  uint32_t const shift = bit % 32;
+  uint32_t const a     = __ldg(words);
+  uint32_t const b     = shift + w > 32 ? __ldg(words + 1) : 0u;
+  uint32_t const c     = shift + w > 64 ? __ldg(words + 2) : 0u;
+  uint64_t const mask  = w < 64 ? (uint64_t{1} << w) - 1 : ~uint64_t{0};
+  return ((static_cast<uint64_t>(__funnelshift_r(b, c, shift)) << 32) |
+          __funnelshift_r(a, b, shift)) &
+         mask;
+}
+
+/**
+ * @brief `scan_passes` for 64-bit passes of 28 to 30 bits.
+ *
+ * Each delta is low + 2^27 * high with high < 8. The high parts of four passes share one scan of
+ * 8-bit fields (32 * 7 < 256). The low parts sum below 2^32, to the 32-bit sum of the deltas less
+ * 2^27 times the sum of the high parts. Each pass continues from the previous pass's last value.
+ */
+template <typename acc_t, uint32_t Passes, typename Place>
+__device__ __forceinline__ void scan_split(uint32_t const (&x)[Passes],
+                                           acc_t lane_min_delta,
+                                           acc_t& carry,
+                                           Place&& place)
+{
+  constexpr uint32_t low_bits = 27;
+  constexpr uint32_t group    = 4;
+  uint32_t high_sums[(Passes + group - 1) / group];
 #pragma unroll
-  for (uint32_t i = 1; i < items_per_lane; ++i) {
-    if (remaining > i * warp_lanes) {
-      wk.advance(warp);
-      if (my_pass == i) {
-        start     = wk.pass_start();
-        bits      = wk.bits;
-        min_delta = wk.min_delta;
-      }
+  for (uint32_t g = 0; g < Passes; g += group) {
+    uint32_t highs = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < group and g + j < Passes; ++j) {
+      highs |= (x[g + j] >> low_bits) << (byte_bits * j);
     }
+    high_sums[g / group] = inclusive_sum(highs);
   }
-  if (remaining > tile_size) { wk.advance(warp); }
-
-  tile_input result{};
-  if (remaining > my_pass * warp_lanes) {
-    result.min_delta         = min_delta;
-    result.bits              = bits;
-    uint32_t const first_bit = (lane % lanes_per_pass) * items_per_lane * bits;
-    auto const* const first  = start + first_bit / byte_bits;
-    auto const aligned       = aligned_word(first);
-    result.shift = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(first) - aligned) * byte_bits +
-                   first_bit % byte_bits;
-    uint32_t const used_bits = result.shift + items_per_lane * bits;
-    auto const page_end      = reinterpret_cast<uintptr_t>(wk.end);
-    auto const* const src    = reinterpret_cast<uint64_t const*>(aligned);
-    for (uint32_t i = 0; i < words_per_lane; ++i) {
-      bool const needed =
-        bits != 0 && i * word_bits < used_bits && aligned + word_bytes * i < page_end;
-      result.words[i] = needed ? src[i] : 0;
-    }
-    if (aligned + word_bytes * words_per_lane > page_end) {
-      for (uint32_t i = 0; i < words_per_lane; ++i) {
-        result.words[i] = clear_past_end(result.words[i], aligned + word_bytes * i, page_end);
-      }
-    }
+#pragma unroll
+  for (uint32_t k = 0; k < Passes; ++k) {
+    uint32_t const high = (high_sums[k / group] >> (byte_bits * (k % group))) & 0xffu;
+    uint32_t const low  = inclusive_sum(x[k]) - (high << low_bits);
+    acc_t const value   = carry + lane_min_delta + static_cast<acc_t>(low) +
+                        (static_cast<acc_t>(high) << low_bits);
+    place(k, value);
+    carry = __shfl_sync(0xffff'ffffu, value, warp_lanes - 1);
   }
-  return result;
 }
 
 /**
- * @brief Unpacks the `Item`-th value of a lane from its tile input.
+ * @brief Reconstructs consecutive passes from their normalized deltas `x`, each at most
+ * `max_width` bits wide (30 for 64-bit outputs), advancing `carry` past them; `place(k, value)`
+ * receives pass `k`.
+ *
+ * The 32 deltas of a pass of width w sum below 2^(w + 5), so a 32-bit scan per pass suffices up to
+ * 27 bits, and at any width for 32-bit outputs.
  */
-template <uint32_t Item>
-__device__ __forceinline__ uint64_t unpack(tile_input const& in)
+template <typename acc_t, uint32_t Passes, typename Place>
+__device__ __forceinline__ void scan_passes(uint32_t const (&x)[Passes],
+                                            uint32_t max_width,
+                                            acc_t lane_min_delta,
+                                            acc_t pass_min_delta,
+                                            acc_t& carry,
+                                            Place&& place)
 {
-  // shift < 64 and bits <= 64, so item k starts in word k or earlier.
-  uint32_t const bit                       = in.shift + Item * in.bits;
-  uint32_t const idx                       = bit / word_bits;
-  uint64_t const upper[words_per_lane - 1] = {in.words[1], in.words[2], in.words[3], in.words[4]};
-  uint64_t const lo                        = select_word<Item + 1>(in.words, idx);
-  uint64_t const hi                        = select_word<Item + 1>(upper, idx);
-  uint64_t const mask = in.bits < word_bits ? (uint64_t{1} << in.bits) - 1 : ~uint64_t{0};
-  return extract64(lo, hi, bit % word_bits) & mask;
+  constexpr uint32_t sum_bits = 5;  // log2(warp_lanes)
+  if (sizeof(acc_t) == sizeof(uint32_t) or max_width + sum_bits <= 32) {
+#pragma unroll
+    for (uint32_t k = 0; k < Passes; ++k) {
+      uint32_t const sum   = inclusive_sum(x[k]);
+      uint32_t const total = __shfl_sync(0xffff'ffffu, sum, warp_lanes - 1);
+      place(k, carry + lane_min_delta + static_cast<acc_t>(sum));
+      carry += static_cast<acc_t>(total) + pass_min_delta;
+    }
+  } else {
+    scan_split(x, lane_min_delta, carry, place);
+  }
 }
 
-template <uint32_t Width>
-struct rank_map_output;
-
 /**
- * @brief Decodes the values of one DELTA_BINARY_PACKED page.
+ * @brief Decodes a block of four mini-blocks of `PassesPerMb` 32-value passes each, packed from
+ * `q` with the bit widths `widths` (one byte each, at most `max_width`), and advances `carry` past
+ * it; `place(k, value)` receives pass `k`.
  *
- * Called by every lane of one warp. `value_limit` below is the header's value count capped at
- * `nz_count`; ordinal 0 is the page's first value, and the remaining ordinals arrive in tiles of
- * `tile_size` starting at ordinal 1. `output` places them in the output column.
- *
- * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
- *
- * @param warp The decoding warp
- * @param data Start of the DELTA_BINARY_PACKED stream
- * @param end End of the page data
- * @param nz_count Number of values to decode
- * @param exchange Shared memory for the output transpose
- * @param staged_header `header_words` words of shared memory for the staged block header
- * @param output Places the decoded values
- * @return 0, `DELTA_PARAMS_UNSUPPORTED` if the page header or a mini-block bit width is invalid,
- * or `DATA_STREAM_OVERRUN` if the page holds fewer than `nz_count` values
+ * The passes of a mini-block start whole words apart at the same bit offset, so each lane issues
+ * every payload load of the block before it unpacks.
  */
-template <uint32_t Width>
-__device__ kernel_error::value_type decode_page(warp_tile const& warp,
-                                                uint8_t const* data,
-                                                uint8_t const* end,
-                                                uint32_t nz_count,
-                                                exchange_type::TempStorage& exchange,
-                                                uint64_t* staged_header,
-                                                rank_map_output<Width>& output)
+template <uint32_t PassesPerMb, typename acc_t, typename Place>
+__device__ __forceinline__ void decode_block(uint8_t const* q,
+                                             uint32_t widths,
+                                             uint32_t max_width,
+                                             uint32_t lane,
+                                             acc_t lane_min_delta,
+                                             acc_t pass_min_delta,
+                                             acc_t& carry,
+                                             Place&& place)
 {
-  uint32_t const lane = warp.thread_rank();
-
-  auto const* p                 = data;
-  auto const block_size         = get_uleb128(p, end);
-  auto const mini_block_count   = get_uleb128(p, end);
-  auto const value_count        = get_uleb128(p, end);
-  zigzag128_t const first_value = get_zz128(p, end);
-  if (not is_valid_delta_header(block_size, mini_block_count, value_count)) {
-    return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+  constexpr uint32_t passes = fast_mini_blocks * PassesPerMb;
+  auto const addr           = reinterpret_cast<uintptr_t>(q);
+  auto const* const base    = reinterpret_cast<uint32_t const*>(addr & ~uintptr_t{3});
+  // Bit offset from `base` of the current mini-block
+  uint32_t bit = static_cast<uint32_t>(addr % 4) * byte_bits;
+  uint32_t lo[passes];
+  uint32_t hi[passes];
+  uint32_t shift[fast_mini_blocks];
+  uint32_t mask[fast_mini_blocks];
+#pragma unroll
+  for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
+    uint32_t const w      = (widths >> (byte_bits * m)) & 0xffu;
+    uint32_t const at     = bit + lane * w;
+    auto const* const ptr = base + at / 32;
+    shift[m]              = at % 32;
+    mask[m]               = __funnelshift_lc(~0u, 0u, w);  // the low w bits
+    bool const spans      = shift[m] + w > 32;
+#pragma unroll
+    for (uint32_t j = 0; j < PassesPerMb; ++j) {
+      lo[m * PassesPerMb + j] = w != 0 ? __ldg(ptr + j * w) : 0u;
+      hi[m * PassesPerMb + j] = spans ? __ldg(ptr + j * w + 1) : 0u;
+    }
+    bit += PassesPerMb * warp_lanes * w;
   }
-  walker wk{end,
-            staged_header,
-            static_cast<uint32_t>(mini_block_count),
-            static_cast<uint32_t>((block_size / mini_block_count) / warp_lanes)};
-  uint32_t const value_limit = cuda::std::min(nz_count, static_cast<uint32_t>(value_count));
-  output.place_first(static_cast<uint64_t>(first_value), value_limit);
-  uint32_t position = cuda::std::min(value_limit, uint32_t{1});
-  uint64_t carry    = static_cast<uint64_t>(first_value);
-
-  // Prefetch the page into L2 in bursts ahead of the read position.
-  uintptr_t prefetched = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{cache_line_bytes - 1};
-  auto const page_end  = reinterpret_cast<uintptr_t>(end);
-  auto prefetch_burst  = [&]() {
-    for (uint32_t k = 0; k < prefetch_window / (cache_line_bytes * warp_lanes); ++k) {
-      auto const line = prefetched + (k * warp_lanes + lane) * cache_line_bytes;
-      if (line < page_end) {
-        // Page data is in global memory; this drops the run-time address space check.
-        __builtin_assume(__isGlobal(reinterpret_cast<void const*>(line)));
-        cuda::apply_access_property(
-          reinterpret_cast<void const*>(line), cache_line_bytes, cuda::access_property::normal{});
-      }
-    }
-    prefetched += prefetch_window;
-  };
-
-  tile_input current{};
-  if (position < value_limit) {
-    prefetch_burst();
-    wk.stage_header(p, warp);
-    wk.enter_block(p, warp);
-    current = load_tile(wk, value_limit - position, warp);
-    output.prefetch(position, value_limit);
+  uint32_t x[passes];
+#pragma unroll
+  for (uint32_t k = 0; k < passes; ++k) {
+    x[k] = __funnelshift_r(lo[k], hi[k], shift[k / PassesPerMb]) & mask[k / PassesPerMb];
   }
-  while (position < value_limit) {
-    if (reinterpret_cast<uintptr_t>(wk.mb_start) + prefetch_window / 2 > prefetched &&
-        prefetched < page_end) {
-      prefetch_burst();
-    }
-    uint32_t const remaining     = value_limit - position;
-    uint32_t const next_position = position + cuda::std::min(uint32_t{tile_size}, remaining);
-    output.next_tile();
-    tile_input next{};
-    if (next_position < value_limit) {
-      next = load_tile(wk, value_limit - next_position, warp);
-      output.prefetch(next_position, value_limit);
-    }
-
-    uint64_t values[items_per_lane];
-    values[0] = unpack<0>(current);
-    values[1] = unpack<1>(current);
-    values[2] = unpack<2>(current);
-    values[3] = unpack<3>(current);
-    for (uint32_t item = 0; item < items_per_lane; ++item) {
-      // Inactive entries must be zero, including their minimum-delta contribution.
-      values[item] = lane * items_per_lane + item < remaining
-                       ? values[item] + static_cast<uint64_t>(current.min_delta)
-                       : uint64_t{0};
-    }
-    for (uint32_t item = 1; item < items_per_lane; ++item) {
-      values[item] += values[item - 1];
-    }
-    uint64_t const lane_total = values[items_per_lane - 1];
-    uint64_t const prefix     = cg::inclusive_scan(warp, lane_total, cg::plus<uint64_t>{});
-    uint64_t const tile_total = warp.shfl(prefix, warp_lanes - 1);
-    uint64_t const offset     = carry + prefix - lane_total;
-    carry += tile_total;
-    for (uint32_t item = 0; item < items_per_lane; ++item) {
-      values[item] += offset;
-    }
-    // The values are blocked; transpose them once for coalesced output stores.
-    exchange_type(exchange).BlockedToStriped(values, values);
-    output.place(position, values, value_limit);
-    // The next tile's exchange reuses the storage.
-    warp.sync();
-    position = next_position;
-    current  = next;
-  }
-  // An in-flight header copy must land before the block's shared memory is released.
-  wk.wait_staged();
-  if (wk.error) {
-    return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
-  }
-  if (position < nz_count) {
-    return static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
-  }
-  return 0;
+  scan_passes(x, max_width, lane_min_delta, pass_min_delta, carry, place);
 }
 
 /**
@@ -1075,143 +833,330 @@ __device__ __forceinline__ void store_value(uint8_t* dst, uint32_t dtype_len, ui
 }
 
 /**
- * @brief Places the ordinals `decode_page` decodes through the nz map's rank map and, when
- * `fill_nulls` is set, zero-fills the null rows between them.
+ * @brief Places the ordinals `decode_page` decodes in the output column.
  *
- * The rank map entries of a tile are loaded one tile ahead, while the decoder loads that tile's
- * packed input, so the stores do not wait on them. The first row of the null gap before an
- * ordinal follows the previous ordinal's row, which a neighboring lane already holds.
+ * With `Mapped`, an ordinal's row comes from the nz map's rank map and the null rows between
+ * values are zero-filled; otherwise each ordinal is its own row. The first row of the null gap
+ * before an ordinal follows the previous ordinal's row, which the lane below (or, for lane 0, the
+ * previous pass) holds.
  *
  * Every lane of the warp calls each member together, so they may use warp collectives.
- * `decode_page` calls `place_first` for ordinal 0, then for each tile `prefetch` while that tile's
- * packed input is loaded, `next_tile` to make it the tile to place, and `place`, whose
- * `values[item]` holds ordinal `tile_start + item * 32 + lane`, valid below `value_limit`.
  *
  * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
  */
-template <uint32_t Width>
+template <uint32_t Width, bool Mapped>
 struct rank_map_output {
   warp_tile warp;
   uint8_t* data_out;       ///< Output of row `first_row`
-  uint32_t const* nz_idx;  ///< Rank map, or null when each ordinal is its own row
+  uint32_t const* nz_idx;  ///< Rank map; read only when `Mapped`
   uint32_t dtype_len;
-  int32_t first_row;  ///< First row the page outputs
-  int32_t row_end;    ///< One past the last row the page outputs
-  bool fill_nulls;
-  int32_t rows[items_per_lane]{};       ///< Rows of the tile being placed, striped like the values
-  int32_t next_rows[items_per_lane]{};  ///< Rows of the prefetched tile
-  int32_t last_row{};                   ///< Row of the ordinal before the tile being placed
+  int32_t first_row;   ///< First row the page outputs
+  int32_t row_end;     ///< One past the last row the page outputs
+  int32_t last_row{};  ///< Row of the ordinal before the pass being placed
 
   [[nodiscard]] __device__ __forceinline__ int32_t row_of(uint32_t ordinal) const
   {
-    return nz_idx != nullptr ? static_cast<int32_t>(nz_idx[ordinal])
-                             : static_cast<int32_t>(ordinal);
+    if constexpr (Mapped) {
+      return static_cast<int32_t>(nz_idx[ordinal]);
+    } else {
+      return static_cast<int32_t>(ordinal);
+    }
+  }
+
+  /**
+   * @brief Row of `ordinal`, or 0 past `value_limit`.
+   */
+  [[nodiscard]] __device__ __forceinline__ int32_t load_row(
+    uint32_t ordinal, [[maybe_unused]] uint32_t value_limit) const
+  {
+    if constexpr (Mapped) {
+      return ordinal < value_limit ? row_of(ordinal) : 0;
+    } else {
+      return static_cast<int32_t>(ordinal);
+    }
+  }
+
+  [[nodiscard]] __device__ __forceinline__ uint32_t width() const
+  {
+    return Width != 0 ? Width : dtype_len;
+  }
+
+  [[nodiscard]] __device__ __forceinline__ uint8_t* address(int32_t row) const
+  {
+    return data_out + static_cast<int64_t>(row - first_row) * width();
+  }
+
+  /**
+   * @brief Stores this lane's value of pass `k` of a block whose first pass it stores at `out`.
+   */
+  __device__ __forceinline__ void store_pass(uint8_t* out, uint32_t k, uint64_t value) const
+  {
+    auto* const dst = out + k * warp_lanes * width();
+    // Streaming stores keep the output, written once, from evicting page data from L2.
+    if constexpr (Width == 8) {
+      __stcs(reinterpret_cast<long long*>(dst), static_cast<long long>(value));
+    } else if constexpr (Width == 4) {
+      __stcs(reinterpret_cast<int*>(dst), static_cast<int>(value));
+    } else {
+      store_value<Width>(dst, dtype_len, value);
+    }
   }
 
   __device__ __forceinline__ void store(int32_t row, uint64_t value) const
   {
-    store_value<Width>(
-      data_out + static_cast<int64_t>(row - first_row) * (Width != 0 ? Width : dtype_len),
-      dtype_len,
-      value);
+    store_value<Width>(address(row), dtype_len, value);
   }
 
   /**
-   * @brief Places one ordinal per active lane and, when `fill_nulls` is set, fills the null rows
-   * between the previous value and it.
+   * @brief When `Mapped`, zero-fills the null rows from `gap_lo` up to `row`, the row of an active
+   * lane's ordinal.
    *
    * Short gaps are filled by the lane that owns the ordinal, long ones by the whole warp.
    */
-  __device__ __forceinline__ void place_one(uint64_t value,
-                                            bool active,
-                                            int32_t row,
-                                            int32_t gap_lo) const
+  __device__ __forceinline__ void fill_gap(bool active, int32_t row, int32_t gap_lo) const
   {
-    if (active && row >= first_row) { store(row, value); }
-    if (!fill_nulls) { return; }
-    // The gap's rows that this page outputs
-    int32_t lo = active ? cuda::std::max(gap_lo, first_row) : 0;
-    int32_t hi = active ? cuda::std::min(row, row_end) : 0;
-    if (hi - lo <= short_gap_rows) {
-      for (auto r = lo; r < hi; ++r) {
-        store(r, 0);
+    if constexpr (Mapped) {
+      // The gap's rows that this page outputs
+      int32_t lo = active ? cuda::std::max(gap_lo, first_row) : 0;
+      int32_t hi = active ? cuda::std::min(row, row_end) : 0;
+      if (hi - lo <= short_gap_rows) {
+        for (auto r = lo; r < hi; ++r) {
+          store(r, 0);
+        }
+        lo = hi;
       }
-      lo = hi;
+      auto const lane = static_cast<int32_t>(warp.thread_rank());
+      for (uint32_t pending = warp.ballot(hi > lo); pending != 0; pending &= pending - 1) {
+        auto const owner     = static_cast<uint32_t>(cuda::std::countr_zero(pending));
+        auto const gap_start = warp.shfl(lo, owner);
+        auto const gap_end   = warp.shfl(hi, owner);
+        for (auto r = gap_start + lane; r < gap_end; r += warp_lanes) {
+          store(r, 0);
+        }
+      }
     }
-    auto const lane = static_cast<int32_t>(warp.thread_rank());
-    for (uint32_t pending = warp.ballot(hi > lo); pending != 0; pending &= pending - 1) {
-      auto const owner     = static_cast<uint32_t>(cuda::std::countr_zero(pending));
-      auto const gap_start = warp.shfl(lo, owner);
-      auto const gap_end   = warp.shfl(hi, owner);
-      for (auto r = gap_start + lane; r < gap_end; r += warp_lanes) {
-        store(r, 0);
-      }
+  }
+
+  /**
+   * @brief When `Mapped`, zero-fills the null rows before the pass whose lane `i` holds ordinal
+   * `pass_start + i`, at row `row`.
+   */
+  __device__ __forceinline__ void fill_pass_gaps(uint32_t pass_start,
+                                                 int32_t row,
+                                                 uint32_t value_limit)
+  {
+    if constexpr (Mapped) {
+      uint32_t const lane        = warp.thread_rank();
+      auto const from_lane_below = warp.shfl_up(row, 1);
+      int32_t const previous     = lane == 0 ? last_row : from_lane_below;
+      last_row                   = warp.shfl(row, warp_lanes - 1);
+      fill_gap(pass_start + lane < value_limit, row, previous + 1);
     }
   }
 
   __device__ __forceinline__ void place_first(uint64_t value, uint32_t value_limit)
   {
-    last_row = value_limit > 0 ? row_of(0) : 0;
-    place_one(value, warp.thread_rank() == 0 && value_limit > 0, last_row, 0);
-  }
-
-  __device__ __forceinline__ void prefetch(uint32_t tile_start, uint32_t value_limit)
-  {
-    for (uint32_t item = 0; item < items_per_lane; ++item) {
-      uint32_t const ordinal = tile_start + item * warp_lanes + warp.thread_rank();
-      next_rows[item]        = ordinal < value_limit ? row_of(ordinal) : 0;
-    }
-  }
-
-  __device__ __forceinline__ void next_tile()
-  {
-    for (uint32_t item = 0; item < items_per_lane; ++item) {
-      rows[item] = next_rows[item];
-    }
-  }
-
-  __device__ __forceinline__ void place(uint32_t tile_start,
-                                        uint64_t const (&values)[items_per_lane],
-                                        uint32_t value_limit)
-  {
-    uint32_t const lane = warp.thread_rank();
-    // Row of each ordinal's predecessor: the same item on the previous lane, the previous item on
-    // the last lane, or, for the tile's first ordinal, the last row of the previous (full) tile.
-    // Only the null fill reads them.
-    int32_t previous[items_per_lane]{};
-    if (fill_nulls) {
-      for (uint32_t item = 0; item < items_per_lane; ++item) {
-        auto const from_lane_below = warp.shfl_up(rows[item], 1);
-        auto const from_last_lane =
-          item == 0 ? last_row : warp.shfl(rows[item - 1], warp_lanes - 1);
-        previous[item] = lane == 0 ? from_last_lane : from_lane_below;
-      }
-      last_row = warp.shfl(rows[items_per_lane - 1], warp_lanes - 1);
-    }
-    for (uint32_t item = 0; item < items_per_lane; ++item) {
-      uint32_t const ordinal = tile_start + item * warp_lanes + lane;
-      place_one(values[item], ordinal < value_limit, rows[item], previous[item] + 1);
-    }
+    last_row          = value_limit > 0 ? row_of(0) : 0;
+    bool const active = warp.thread_rank() == 0 && value_limit > 0;
+    if (active && last_row >= first_row) { store(last_row, value); }
+    fill_gap(active, last_row, 0);
   }
 
   /**
-   * @brief When `fill_nulls` is set, zero-fills the null rows after the page's last value.
+   * @brief Places the pass whose lane `i` holds ordinal `pass_start + i`, at row `row`, and
+   * zero-fills the null rows before it.
+   */
+  __device__ __forceinline__ void place(uint64_t value,
+                                        uint32_t pass_start,
+                                        int32_t row,
+                                        uint32_t value_limit)
+  {
+    if (pass_start + warp.thread_rank() < value_limit && row >= first_row) { store(row, value); }
+    fill_pass_gaps(pass_start, row, value_limit);
+  }
+
+  /**
+   * @brief When `Mapped`, zero-fills the null rows after the page's last value.
    *
    * @param nz_count Number of valid values in the page, all of them placed
    */
   __device__ __forceinline__ void fill_tail(uint32_t nz_count) const
   {
-    if (!fill_nulls) { return; }
-    auto const start =
-      nz_count > 0 ? cuda::std::max(row_of(nz_count - 1) + 1, first_row) : first_row;
-    for (auto row = start + static_cast<int32_t>(warp.thread_rank()); row < row_end;
-         row += warp_lanes) {
-      store(row, 0);
+    if constexpr (Mapped) {
+      auto const start =
+        nz_count > 0 ? cuda::std::max(row_of(nz_count - 1) + 1, first_row) : first_row;
+      for (auto row = start + static_cast<int32_t>(warp.thread_rank()); row < row_end;
+           row += warp_lanes) {
+        store(row, 0);
+      }
     }
   }
 };
 
-}  // namespace nz_register_delta
+/**
+ * @brief Decodes whole blocks of four mini-blocks of `PassesPerMb` passes each, starting at `p`,
+ * until the page's last block or a block whose header `read_block_header` rejects, whose bit widths
+ * exceed `max_fast_width` or whose packed values run past `end`.
+ */
+template <uint32_t PassesPerMb, uint32_t Width, bool Mapped, typename acc_t>
+__device__ __forceinline__ void decode_whole_blocks(uint8_t const*& p,
+                                                    uint8_t const* end,
+                                                    uint32_t& position,
+                                                    uint32_t value_limit,
+                                                    acc_t& carry,
+                                                    l1_toucher& touch,
+                                                    rank_map_output<Width, Mapped>& output,
+                                                    uint32_t lane)
+{
+  // 32-bit unpacking, and for 64-bit outputs the limit of `scan_split`
+  constexpr uint32_t max_fast_width   = sizeof(acc_t) == sizeof(uint32_t) ? 32 : 30;
+  constexpr uint32_t passes           = fast_mini_blocks * PassesPerMb;
+  constexpr uint32_t block_values     = passes * warp_lanes;
+  constexpr uint32_t mb_bytes_per_bit = PassesPerMb * pass_bytes_per_bit;
+  while (position + block_values <= value_limit) {
+    block_header h;
+    if (not read_block_header(p, end, h)) { return; }
+    uint32_t max_width = 0;
+#pragma unroll
+    for (uint32_t m = 0; m < fast_mini_blocks; ++m) {
+      max_width = cuda::std::max(max_width, (h.widths >> (byte_bits * m)) & 0xffu);
+    }
+    auto const* const q    = p + h.bytes;
+    auto const* const next = q + mb_bytes_per_bit * __dp4a(h.widths, 0x0101'0101u, 0u);
+    if (max_width > max_fast_width or next > end) { return; }
+    // Load the next block, assumed to be about as long as this one, into L1.
+    touch.ahead(reinterpret_cast<uintptr_t>(next), static_cast<int32_t>(next - p), lane);
+
+    auto const min_delta       = static_cast<acc_t>(h.min_delta);
+    acc_t const lane_min_delta = static_cast<acc_t>(lane + 1) * min_delta;
+    acc_t const pass_min_delta = static_cast<acc_t>(warp_lanes) * min_delta;
+    if constexpr (Mapped) {
+      // Store the values at their rows, then zero-fill the null rows between them.
+      int32_t rows[passes];
+#pragma unroll
+      for (uint32_t k = 0; k < passes; ++k) {
+        rows[k] = output.row_of(position + k * warp_lanes + lane);
+      }
+      decode_block<PassesPerMb>(
+        q, h.widths, max_width, lane, lane_min_delta, pass_min_delta, carry, [&](uint32_t k, acc_t v) {
+          if (rows[k] >= output.first_row) { output.store(rows[k], static_cast<uint64_t>(v)); }
+        });
+#pragma unroll 1
+      for (uint32_t k = 0; k < passes; ++k) {
+        uint32_t const pass_start = position + k * warp_lanes;
+        output.fill_pass_gaps(pass_start, output.row_of(pass_start + lane), value_limit);
+      }
+    } else {
+      uint8_t* const out = output.address(static_cast<int32_t>(position + lane));
+      decode_block<PassesPerMb>(
+        q, h.widths, max_width, lane, lane_min_delta, pass_min_delta, carry, [&](uint32_t k, acc_t v) {
+          output.store_pass(out, k, static_cast<uint64_t>(v));
+        });
+    }
+    position += block_values;
+    p = next;
+  }
+}
+
+/**
+ * @brief Decodes the values of one DELTA_BINARY_PACKED page.
+ *
+ * Called by every lane of one warp. `value_limit` below is the header's value count capped at
+ * `nz_count`; ordinal 0 is the page's first value, and the remaining ordinals arrive in 32-value
+ * passes starting at ordinal 1. `output` places them in the output column.
+ *
+ * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
+ * @tparam Mapped Whether rows come from the rank map, with null rows zero-filled
+ *
+ * @param warp The decoding warp
+ * @param data Start of the DELTA_BINARY_PACKED stream
+ * @param end End of the page data
+ * @param nz_count Number of values to decode
+ * @param touch_sink One word of shared memory per lane for `l1_toucher`
+ * @param output Places the decoded values
+ * @return 0, `DELTA_PARAMS_UNSUPPORTED` if the page header or a mini-block bit width is invalid,
+ * or `DATA_STREAM_OVERRUN` if the page holds fewer than `nz_count` values
+ */
+template <uint32_t Width, bool Mapped>
+__device__ kernel_error::value_type decode_page(warp_tile const& warp,
+                                                uint8_t const* data,
+                                                uint8_t const* end,
+                                                uint32_t nz_count,
+                                                volatile uint32_t* touch_sink,
+                                                rank_map_output<Width, Mapped>& output)
+{
+  // 32-bit outputs need only the low 32 bits of every sum.
+  using acc_t = cuda::std::conditional_t<Width == 4, uint32_t, uint64_t>;
+
+  uint32_t const lane = warp.thread_rank();
+
+  auto const* p                 = data;
+  auto const block_size         = get_uleb128(p, end);
+  auto const mini_block_count   = get_uleb128(p, end);
+  auto const value_count        = get_uleb128(p, end);
+  zigzag128_t const first_value = get_zz128(p, end);
+  if (not is_valid_delta_header(block_size, mini_block_count, value_count)) {
+    return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+  }
+  // Both counts fit in 32 bits once the header is valid.
+  auto const mb_count      = static_cast<uint32_t>(mini_block_count);
+  auto const passes_per_mb = static_cast<uint32_t>(block_size) / mb_count / warp_lanes;
+  // Bytes of packed data in a mini-block per bit of width
+  uint32_t const mb_bytes_per_bit = passes_per_mb * pass_bytes_per_bit;
+  bool const fast_layout          = mb_count == fast_mini_blocks and passes_per_mb <= 2;
+
+  uint32_t const value_limit = cuda::std::min(nz_count, static_cast<uint32_t>(value_count));
+  output.place_first(static_cast<uint64_t>(first_value), value_limit);
+  uint32_t position = cuda::std::min(value_limit, uint32_t{1});
+  auto carry        = static_cast<acc_t>(static_cast<uint64_t>(first_value));
+
+  l1_toucher touch{touch_sink + lane,
+                   reinterpret_cast<uintptr_t>(end),
+                   reinterpret_cast<uintptr_t>(p) & ~uintptr_t{sector_bytes - 1}};
+  while (position < value_limit) {
+    if (fast_layout and (Mapped or static_cast<int32_t>(position) >= output.first_row)) {
+      if (passes_per_mb == 2) {
+        decode_whole_blocks<2>(p, end, position, value_limit, carry, touch, output, lane);
+      } else {
+        decode_whole_blocks<1>(p, end, position, value_limit, carry, touch, output, lane);
+      }
+      if (position >= value_limit) { break; }
+    }
+    // The page's last block, or one the fast path does not take, one pass at a time. Like
+    // `delta_binary_decoder::check_mini_block`, each mini-block holding values must be at most 64
+    // bits wide and end within the page.
+    auto const* cursor   = p;
+    auto const min_delta = static_cast<acc_t>(static_cast<uint64_t>(get_zz128(cursor, end)));
+    auto const* const widths   = cursor;
+    auto const* mb_data        = cursor + mb_count;
+    acc_t const lane_min_delta = static_cast<acc_t>(lane + 1) * min_delta;
+    for (uint32_t m = 0; m < mb_count and position < value_limit; ++m) {
+      uint32_t const w = widths + m < end ? widths[m] : 0u;
+      if (w > 64 or reinterpret_cast<uintptr_t>(mb_data) + static_cast<size_t>(w) * mb_bytes_per_bit >
+                      reinterpret_cast<uintptr_t>(end)) {
+        return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+      }
+      for (uint32_t j = 0; j < passes_per_mb and position < value_limit; ++j) {
+        int32_t const row    = output.load_row(position + lane, value_limit);
+        uint64_t const delta = w != 0 ? unpack64(mb_data + j * w * pass_bytes_per_bit, w, lane) : 0;
+        acc_t const value =
+          carry + lane_min_delta +
+          static_cast<acc_t>(inclusive_sum(static_cast<unsigned long long>(delta)));
+        output.place(static_cast<uint64_t>(value), position, row, value_limit);
+        carry    = __shfl_sync(0xffff'ffffu, value, warp_lanes - 1);
+        position = cuda::std::min(position + warp_lanes, value_limit);
+      }
+      mb_data += static_cast<size_t>(w) * mb_bytes_per_bit;
+    }
+    p = mb_data;
+  }
+  if (position < nz_count) {
+    return static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
+  }
+  return 0;
+}
+
+}  // namespace nz_lean_delta
 
 /**
  * @brief Decodes a mapped page through its rank map.
@@ -1219,15 +1164,14 @@ struct rank_map_output {
  * @return 0 or the decode error
  */
 __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
-  nz_register_delta::warp_tile const& warp,
+  nz_lean_delta::warp_tile const& warp,
   PageInfo& page,
   device_span<ColumnChunkDesc const> chunks,
   size_t min_row,
   size_t num_rows)
 {
   __shared__ __align__(16) full_page_decode_state state_g;
-  __shared__ nz_register_delta::exchange_type::TempStorage exchange;
-  __shared__ uint64_t staged_header[nz_register_delta::header_words];
+  __shared__ volatile uint32_t touch_sink[nz_lean_delta::warp_lanes];
   auto* const s = &state_g;
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int32_t>(warp.thread_rank())};
@@ -1258,38 +1202,39 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   auto const dtype_len = static_cast<uint32_t>(s->output_cvt.dtype_len);
   auto const first_row = s->setup.first_row;
   // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
-  // turns the partial-sector stores of a sparse rank map into full-sector ones.
-  // Resolve the common output widths at compile time.
-  auto decode = [&]<uint32_t Width>() {
-    nz_register_delta::rank_map_output<Width> output{warp,
-                                                     ni.data_out,
-                                                     process_nulls ? nz_idx : nullptr,
-                                                     dtype_len,
-                                                     first_row,
-                                                     first_row + s->setup.num_rows,
-                                                     process_nulls};
-    auto const error = nz_register_delta::decode_page(warp,
-                                                      s->stream.data_start,
-                                                      s->stream.data_end,
-                                                      static_cast<uint32_t>(nz_count),
-                                                      exchange,
-                                                      staged_header,
-                                                      output);
+  // turns the partial-sector stores of a sparse rank map into full-sector ones. Pages without nulls
+  // place each value at its own row. Resolve the common output widths at compile time.
+  auto decode = [&]<uint32_t Width, bool Mapped>() {
+    nz_lean_delta::rank_map_output<Width, Mapped> output{
+      warp, ni.data_out, nz_idx, dtype_len, first_row, first_row + s->setup.num_rows};
+    auto const error = nz_lean_delta::decode_page(warp,
+                                                  s->stream.data_start,
+                                                  s->stream.data_end,
+                                                  static_cast<uint32_t>(nz_count),
+                                                  touch_sink,
+                                                  output);
     if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
     return error;
   };
+  if (process_nulls) {
+    switch (dtype_len) {
+      case 8: return decode.template operator()<8, true>();
+      case 4: return decode.template operator()<4, true>();
+      default: return decode.template operator()<0, true>();
+    }
+  }
   switch (dtype_len) {
-    case 8: return decode.template operator()<8>();
-    case 4: return decode.template operator()<4>();
-    default: return decode.template operator()<0>();
+    case 8: return decode.template operator()<8, false>();
+    case 4: return decode.template operator()<4, false>();
+    default: return decode.template operator()<0, false>();
   }
 }
 
 // Decodes flat DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
 // using the nz map's rank map instead of decoding definition levels itself. One warp decodes each
-// page. The launch bounds require only one resident block per SM, so the compiler does not limit
-// registers to raise occupancy.
-CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size, 1)
+// page. The launch bounds cap registers so that 32 page warps stay resident per SM.
+CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size,
+                                    decode_delta_binary_with_nz_map_min_blocks)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
                                          size_t min_row,
