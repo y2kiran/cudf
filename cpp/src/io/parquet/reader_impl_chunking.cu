@@ -284,15 +284,19 @@ void reader_impl::setup_next_subpass(read_mode mode)
                                                            pass.num_rows,
                                                            _stream,
                                                            _mr.as_temporary());
-      if (_nz_map_enabled) {
-        pass.nz_map_sizes = compute_nz_map_sizes(
-          pass.chunks, pass.pages, pass.skip_rows, pass.num_rows, _stream, _mr.as_temporary());
-      }
+      // Always computed: flat FIXED_WIDTH_DICT pages get a map regardless of the flag.
+      pass.nz_map_sizes = compute_nz_map_sizes(pass.chunks,
+                                               pass.pages,
+                                               pass.skip_rows,
+                                               pass.num_rows,
+                                               _nz_map_enabled,
+                                               _stream,
+                                               _mr.as_temporary());
     }
     include_scratch_size(pass.decomp_scratch_sizes, c_info, _stream, _mr);
     include_scratch_size(pass.string_offset_sizes, c_info, _stream, _mr);
     include_scratch_size(pass.level_decode_sizes, c_info, _stream, _mr);
-    if (_nz_map_enabled) { include_scratch_size(pass.nz_map_sizes, c_info, _stream, _mr); }
+    include_scratch_size(pass.nz_map_sizes, c_info, _stream, _mr);
 
     auto iter               = cuda::counting_iterator<size_t>{0};
     auto const pass_max_row = pass.skip_rows + pass.num_rows;

@@ -221,24 +221,62 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // Each launcher passes its encoding's mapped bit to both kernels, so the consumer's launch and
   // the level-decoding kernel's per-page skip agree, and no page is decoded by neither.
   auto has_flat_nz_map               = false;
+  // Flat FIXED_WIDTH_DICT pages always carry a map; their only decoder consumes it.
+  auto has_dict_nz_map               = false;
   std::uint32_t mapped_kernel_mask   = 0;
   std::uint32_t unmapped_kernel_mask = 0;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo const& page) {
     auto const mapped = _nz_map_enabled && page.has_nz_map(nz_map_kind::DELTA_FLAT);
     has_flat_nz_map |= mapped;
+    has_dict_nz_map |= page.has_nz_map(nz_map_kind::DICT_FLAT);
     (mapped ? mapped_kernel_mask : unmapped_kernel_mask) |=
       static_cast<std::uint32_t>(page.kernel_mask);
   });
+  auto const run_nz_map_producer = has_flat_nz_map || has_dict_nz_map;
+  // Page lists of the fused FIXED_WIDTH_DICT decoder: pages whose dictionary it stages in shared
+  // memory, then those it decodes one warp per page. Pinned on the host and kept until the sync
+  // after decoding, since the copy reads the host buffer when it runs.
+  cudf::detail::hostdevice_vector<int32_t> dict_flat_pages;
+  size_t num_staged_dict_pages = 0;
+  size_t staged_dict_size      = 0;
+  if (has_dict_nz_map) {
+    std::vector<size_t> chunk_dict_sizes(pass.chunks.size(), 0);
+    std::for_each(pass.pages.begin(), pass.pages.end(), [&](PageInfo const& page) {
+      if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0) {
+        chunk_dict_sizes[page.chunk_idx] = std::max(
+          chunk_dict_sizes[page.chunk_idx], static_cast<size_t>(page.uncompressed_page_size));
+      }
+    });
+    std::vector<int32_t> staged_pages;
+    std::vector<int32_t> warp_pages;
+    for (size_t idx = 0; idx < subpass.pages.size(); ++idx) {
+      auto const& page = subpass.pages[idx];
+      if (not page.has_nz_map(nz_map_kind::DICT_FLAT)) { continue; }
+      auto const dict_size = chunk_dict_sizes[page.chunk_idx];
+      if (dict_size <= dict_flat_max_staged_dict_bytes) {
+        staged_pages.push_back(static_cast<int32_t>(idx));
+        staged_dict_size = std::max(staged_dict_size, dict_size);
+      } else {
+        warp_pages.push_back(static_cast<int32_t>(idx));
+      }
+    }
+    num_staged_dict_pages = staged_pages.size();
+    dict_flat_pages       = cudf::detail::hostdevice_vector<int32_t>(
+      staged_pages.size() + warp_pages.size(), _stream, _mr.as_temporary());
+    std::copy(staged_pages.begin(), staged_pages.end(), dict_flat_pages.begin());
+    std::copy(warp_pages.begin(), warp_pages.end(), dict_flat_pages.begin() + num_staged_dict_pages);
+    dict_flat_pages.host_to_device_async(_stream);
+  }
 
   // The producer gets its own stream, so the other decoders overlap with it.
   int const nkernels = std::bitset<32>(kernel_mask).count();
-  auto streams       = cudf::detail::fork_streams(_stream, nkernels + (has_flat_nz_map ? 1 : 0));
+  auto streams = cudf::detail::fork_streams(_stream, nkernels + (run_nz_map_producer ? 1 : 0));
   // Only forked when there is a map to produce. Without one there is nothing to order, and the
   // launchers ignore the consumer streams below, so `_stream` stands in rather than aliasing a
   // decoder's stream.
-  auto const nz_map_stream = has_flat_nz_map ? streams.back() : _stream;
+  auto const nz_map_stream = run_nz_map_producer ? streams.back() : _stream;
 
-  if (has_flat_nz_map) {
+  if (run_nz_map_producer) {
     precompute_flat_nz_map(subpass.pages,
                            pass.chunks,
                            subpass_page_mask_span(),
@@ -250,13 +288,14 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
-  constexpr std::size_t num_consumers = 3;
-  auto const consumer_streams         = has_flat_nz_map
+  constexpr std::size_t num_consumers = 4;
+  auto const consumer_streams         = run_nz_map_producer
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
   auto const dlba_consumer_stream     = consumer_streams[0];
   auto const delta_consumer_stream    = consumer_streams[1];
   auto const dba_consumer_stream      = consumer_streams[2];
+  auto const dict_consumer_stream     = consumer_streams[3];
 
   int s_idx = 0;
 
@@ -439,9 +478,22 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     decode_data(decode_kernel_mask::BOOLEAN_LIST);
   }
 
-  // launch fixed width type decoder with dictionaries
+  // launch the fused fixed width dictionary decoder for flat columns. It reads the nz map, so it
+  // runs on a consumer stream ordered after the producer.
   if (BitAnd(kernel_mask, decode_kernel_mask::FIXED_WIDTH_DICT) != 0) {
-    decode_data(decode_kernel_mask::FIXED_WIDTH_DICT);
+    decode_fixed_width_dict_page_data(subpass.pages,
+                                      pass.chunks,
+                                      num_rows,
+                                      skip_rows,
+                                      subpass_page_mask_span(),
+                                      cudf::device_span<int32_t const>(dict_flat_pages.device_ptr(),
+                                                                       num_staged_dict_pages),
+                                      cudf::device_span<int32_t const>(
+                                        dict_flat_pages.device_ptr() + num_staged_dict_pages,
+                                        dict_flat_pages.size() - num_staged_dict_pages),
+                                      staged_dict_size,
+                                      error_code.data(),
+                                      dict_consumer_stream);
   }
 
   // launch fixed width type decoder with dictionaries for lists
@@ -468,7 +520,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // synchronize the streams
   cudf::detail::join_streams(streams, _stream);
-  if (has_flat_nz_map) { cudf::detail::join_streams(consumer_streams, _stream); }
+  if (run_nz_map_producer) { cudf::detail::join_streams(consumer_streams, _stream); }
 
   // the delta_temp_buf in the subpass struct can be freed now
   subpass.delta_temp_buf = cuda::device_buffer<uint8_t>(

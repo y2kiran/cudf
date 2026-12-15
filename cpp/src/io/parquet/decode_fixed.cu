@@ -10,12 +10,18 @@
 #include "rle_stream.cuh"
 
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 
 #include <cooperative_groups.h>
 #include <cuda/cmath>
+#include <cuda/std/algorithm.lower_bound.h>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
 #include <cuda/std/iterator>
+#include <cuda/std/type_traits>
+
+#include <algorithm>
 
 namespace cudf::io::parquet::detail {
 
@@ -150,6 +156,48 @@ __device__ void decode_dict_indices_as_int32(
   }
 }
 
+/**
+ * @brief Convert and store one fixed-width value, reading it from the page or dictionary.
+ *
+ * @param s Page decode state
+ * @param sb State buffers holding the dictionary index for `src_pos`
+ * @param src_pos Source value position
+ * @param dst Output location for the converted value
+ * @param dtype Parquet physical type of the column
+ * @param dtype_len Output element size in bytes
+ */
+template <typename state_buf>
+__device__ inline void decode_fixed_width_value(
+  auto* s, state_buf* const sb, int src_pos, void* dst, Type dtype, uint32_t dtype_len)
+{
+  if (s->setup.col.logical_type.has_value() &&
+      s->setup.col.logical_type->type == LogicalType::DECIMAL) {
+    read_fixed_width_decimal(s, sb, src_pos, dst);
+  } else if (dtype == Type::BOOLEAN) {
+    read_boolean(sb, src_pos, static_cast<uint8_t*>(dst));
+  } else if (dtype == Type::INT96) {
+    read_int96_timestamp(s, sb, src_pos, static_cast<int64_t*>(dst));
+  } else if (dtype_len == 8) {
+    if (s->output_cvt.dtype_len_in == 4) {
+      // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
+      // TIME_MILLIS is the only duration type stored as int32:
+      // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
+      auto const dst_ptr = static_cast<uint32_t*>(dst);
+      read_fixed_width_value_fast(s, sb, src_pos, dst_ptr);
+      // zero out most significant bytes
+      cuda::std::memset(dst_ptr + 1, 0, sizeof(int32_t));
+    } else if (s->output_cvt.ts_scale) {
+      read_int64_timestamp(s, sb, src_pos, static_cast<int64_t*>(dst));
+    } else {
+      read_fixed_width_value_fast(s, sb, src_pos, static_cast<uint2*>(dst));
+    }
+  } else if (dtype_len == 4) {
+    read_fixed_width_value_fast(s, sb, src_pos, static_cast<uint32_t*>(dst));
+  } else {
+    read_nbyte_fixed_width_value(s, sb, src_pos, static_cast<uint8_t*>(dst), dtype_len);
+  }
+}
+
 template <int block_size, bool has_lists_t, copy_mode copy_mode_t, typename state_buf>
 __device__ void decode_fixed_width_values(auto* s, state_buf* const sb, int start, int end, int t)
 {
@@ -192,32 +240,7 @@ __device__ void decode_fixed_width_values(auto* s, state_buf* const sb, int star
 
     void* const dst = data_out + (static_cast<size_t>(dst_pos) * dtype_len);
 
-    if (s->setup.col.logical_type.has_value() &&
-        s->setup.col.logical_type->type == LogicalType::DECIMAL) {
-      read_fixed_width_decimal(s, sb, src_pos, dst);
-    } else if (dtype == Type::BOOLEAN) {
-      read_boolean(sb, src_pos, static_cast<uint8_t*>(dst));
-    } else if (dtype == Type::INT96) {
-      read_int96_timestamp(s, sb, src_pos, static_cast<int64_t*>(dst));
-    } else if (dtype_len == 8) {
-      if (s->output_cvt.dtype_len_in == 4) {
-        // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
-        // TIME_MILLIS is the only duration type stored as int32:
-        // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
-        auto const dst_ptr = static_cast<uint32_t*>(dst);
-        read_fixed_width_value_fast(s, sb, src_pos, dst_ptr);
-        // zero out most significant bytes
-        cuda::std::memset(dst_ptr + 1, 0, sizeof(int32_t));
-      } else if (s->output_cvt.ts_scale) {
-        read_int64_timestamp(s, sb, src_pos, static_cast<int64_t*>(dst));
-      } else {
-        read_fixed_width_value_fast(s, sb, src_pos, static_cast<uint2*>(dst));
-      }
-    } else if (dtype_len == 4) {
-      read_fixed_width_value_fast(s, sb, src_pos, static_cast<uint32_t*>(dst));
-    } else {
-      read_nbyte_fixed_width_value(s, sb, src_pos, static_cast<uint8_t*>(dst), dtype_len);
-    }
+    decode_fixed_width_value(s, sb, src_pos, dst, dtype, dtype_len);
 
     thread_pos += max_batch_size;
   }
@@ -975,8 +998,8 @@ __device__ void skip_ahead_in_decoding(auto* s,
 template <decode_kernel_mask kernel_mask_t>
 CUDF_HOST_DEVICE constexpr bool has_dict()
 {
-  return (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT) ||
-         (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT_NESTED) ||
+  // Flat FIXED_WIDTH_DICT pages are decoded by `decode_fixed_width_dict_flat_kernel` instead.
+  return (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT_NESTED) ||
          (kernel_mask_t == decode_kernel_mask::FIXED_WIDTH_DICT_LIST) ||
          (kernel_mask_t == decode_kernel_mask::STRING_DICT) ||
          (kernel_mask_t == decode_kernel_mask::STRING_DICT_NESTED) ||
@@ -1355,6 +1378,450 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   if (t == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Fused decoder for flat FIXED_WIDTH_DICT pages.
+//
+// One block decodes up to `max_pages_per_block` consecutive pages, one at a time. Consecutive pages mostly
+// belong to one column chunk and so share a dictionary, which the block copies into shared memory
+// once when it is small enough; random dictionary reads then stay out of L1 and L2. The block walks
+// a page's RLE/bit-packed dictionary-index runs in order, with every thread parsing the same run
+// headers, so the walk needs no synchronization. Within a run, each thread unpacks the index of one
+// value, reads the dictionary entry and writes it straight to its output row. Rows come from the page's DICT_FLAT nz map,
+// computed by `precompute_flat_nz_map`, so definition levels are never decoded here. The rank of a
+// valid value in the page is also its position in the dictionary-index stream.
+// ---------------------------------------------------------------------------------------------
+namespace dict_flat {
+
+/// Threads per block of the staged kernel. All of them decode one page at a time.
+constexpr int block_size = 128;
+/// Most consecutive pages one block of the staged kernel decodes. They share a staged dictionary
+/// while they share a chunk.
+constexpr int max_pages_per_block = 8;
+/// Waves of blocks the staged kernel's grid aims for before it gives a block more than one page.
+constexpr int target_waves = 4;
+/// Threads per block of the kernel for large dictionaries: one warp decodes one page.
+constexpr int warp_block_size = cudf::detail::warp_size;
+/// Values of a bit-packed run each thread decodes per batch, with their loads in flight together.
+constexpr int ilp = 4;
+static_assert(dict_flat_max_staged_dict_bytes <= 48 * 1024,
+              "the staged dictionary must fit in the default dynamic shared memory limit");
+
+/// How a page's values are read from its dictionary. Uniform across a page.
+enum class gather_kind : uint8_t {
+  W4_ALIGNED,    ///< 4-byte values, 4-byte-aligned dictionary
+  W4_UNALIGNED,  ///< 4-byte values, unaligned dictionary
+  W8_ALIGNED,    ///< 8-byte values, 8-byte-aligned dictionary
+  W8_UNALIGNED,  ///< 8-byte values, unaligned dictionary
+  GENERIC,       ///< Any other type or conversion, through `decode_fixed_width_value`
+};
+
+/// Single-slot state buffer, so `decode_fixed_width_value` can read one thread-local index.
+struct single_index_buffer {
+  static constexpr int dict_buf_size = 1;
+  uint32_t dict_idx[1];
+};
+
+template <gather_kind kind_t>
+using value_t = cuda::std::conditional_t<kind_t == gather_kind::W4_ALIGNED or
+                                           kind_t == gather_kind::W4_UNALIGNED,
+                                         uint32_t,
+                                         uint64_t>;
+
+/**
+ * @brief Chooses how the page's dictionary values are read.
+ */
+__device__ inline gather_kind select_gather_kind(auto const* s)
+{
+  auto const dtype        = s->setup.col.physical_type;
+  auto const dtype_len    = s->output_cvt.dtype_len;
+  auto const dtype_len_in = s->output_cvt.dtype_len_in;
+  auto const dict_addr    = reinterpret_cast<uintptr_t>(s->stream.dict_base);
+  // INT32 decimals stored as DECIMAL32 and INT64 decimals stored as DECIMAL64 are plain copies.
+  if ((dtype == Type::INT32 or dtype == Type::FLOAT) and dtype_len == 4 and dtype_len_in == 4) {
+    return dict_addr % sizeof(uint32_t) == 0 ? gather_kind::W4_ALIGNED : gather_kind::W4_UNALIGNED;
+  }
+  if ((dtype == Type::INT64 or dtype == Type::DOUBLE) and dtype_len == 8 and dtype_len_in == 8 and
+      s->output_cvt.ts_scale == 0) {
+    return dict_addr % sizeof(uint64_t) == 0 ? gather_kind::W8_ALIGNED : gather_kind::W8_UNALIGNED;
+  }
+  return gather_kind::GENERIC;
+}
+
+/**
+ * @brief Returns index `local` of a bit-packed run whose packed data starts at `payload`.
+ *
+ * Uses aligned, read-only 8-byte loads: page data does not change while it is decoded. The reader
+ * pads page buffers to a multiple of 8 bytes, so an aligned word holding at least one in-bounds byte
+ * cannot leave the allocation.
+ */
+__device__ __forceinline__ uint32_t read_packed_index(
+  uint8_t const* payload, uint8_t const* end, uint32_t local, uint32_t bits, uint32_t mask)
+{
+  uint64_t const bit   = uint64_t{local} * bits;
+  auto const byte_addr = reinterpret_cast<uintptr_t>(payload + (bit >> 3));
+  auto const word      = byte_addr & ~uintptr_t{sizeof(uint64_t) - 1};
+  auto const end_addr  = reinterpret_cast<uintptr_t>(end);
+  if (word >= end_addr) { return 0; }
+  auto const shift = static_cast<uint32_t>((byte_addr - word) * 8 + (bit & 7));
+  uint64_t value   = __ldg(reinterpret_cast<unsigned long long const*>(word)) >> shift;
+  // `bits` is at most 32, so a value only spills into the next word when `shift` > 32.
+  if (shift + bits > 64 and word + sizeof(uint64_t) < end_addr) {
+    value |= static_cast<uint64_t>(
+               __ldg(reinterpret_cast<unsigned long long const*>(word + sizeof(uint64_t))))
+             << (64 - shift);
+  }
+  return static_cast<uint32_t>(value) & mask;
+}
+
+/**
+ * @brief Returns the repeated index of an RLE run: `ceil(bits / 8)` little-endian bytes.
+ */
+__device__ __forceinline__ uint32_t read_rle_index(uint8_t const* p,
+                                                   uint8_t const* end,
+                                                   uint32_t bits)
+{
+  uint32_t value = 0;
+  for (uint32_t i = 0; i * 8 < bits and p + i < end; ++i) {
+    value |= static_cast<uint32_t>(p[i]) << (8 * i);
+  }
+  return value;
+}
+
+/**
+ * @brief Reads dictionary entry `idx`, or 0 if it lies outside the dictionary.
+ *
+ * @tparam smem_t Whether `dict` is the block's shared-memory copy of the dictionary
+ */
+template <gather_kind kind_t, bool smem_t>
+__device__ __forceinline__ value_t<kind_t> load_dict_value(uint8_t const* dict,
+                                                           uint32_t dict_size,
+                                                           uint32_t idx)
+{
+  using T                 = value_t<kind_t>;
+  uint64_t const byte_pos = uint64_t{idx} * sizeof(T);
+  if (byte_pos + sizeof(T) > dict_size) { return 0; }
+  auto const* const src = dict + byte_pos;
+  if constexpr (smem_t and (kind_t == gather_kind::W4_ALIGNED or
+                            kind_t == gather_kind::W8_ALIGNED)) {
+    return *reinterpret_cast<T const*>(src);
+  } else if constexpr (kind_t == gather_kind::W4_ALIGNED) {
+    return __ldg(reinterpret_cast<uint32_t const*>(src));
+  } else if constexpr (kind_t == gather_kind::W4_UNALIGNED) {
+    return cudf::io::unaligned_load<uint32_t>(src);
+  } else if constexpr (kind_t == gather_kind::W8_ALIGNED) {
+    return __ldg(reinterpret_cast<unsigned long long const*>(src));
+  } else {
+    uint2 value;
+    gpuStoreOutput(&value, dict, static_cast<uint32_t>(byte_pos), dict_size);
+    return cuda::std::bit_cast<uint64_t>(value);
+  }
+}
+
+/**
+ * @brief Decodes the dictionary-index ranks `[rank_begin, rank_end)` of one page.
+ *
+ * @tparam nthreads Threads decoding the page: the whole block
+ * @tparam smem_t Whether `s->stream.dict_base` is the block's shared-memory copy of the dictionary
+ * @param t Thread rank in the block
+ * @param s Page decode state
+ * @param row_map Rank map (`row_map[rank]` is the page row of that valid value), or null when each
+ * rank is its own row
+ * @param rank_begin First rank in the requested row range
+ * @param rank_end One past the last rank in the requested row range
+ */
+template <int nthreads, gather_kind kind_t, bool smem_t>
+__device__ void decode_page(int t, auto* s, uint32_t const* row_map, int rank_begin, int rank_end)
+{
+  auto const bits      = static_cast<uint32_t>(s->stream.dict_bits);
+  auto const* start    = s->stream.data_start;
+  auto const* end      = s->stream.data_end;
+  auto const mask      = bits >= 32 ? ~uint32_t{0} : (uint32_t{1} << bits) - 1;
+  auto const first_row = s->setup.first_row;
+  auto* const data_out = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1].data_out;
+  auto const* dict     = s->stream.dict_base;
+  auto const dict_size = static_cast<uint32_t>(s->stream.dict_size);
+
+  // Output row (relative to the page's first output row) of the value with rank `rank`.
+  auto row_of = [&](int rank) {
+    return (row_map != nullptr ? static_cast<int>(row_map[rank]) : rank) - first_row;
+  };
+  // Writes the dictionary value for index `idx` to the row of `rank`.
+  auto put = [&](int rank, uint32_t idx) {
+    int const row = row_of(rank);
+    if constexpr (kind_t == gather_kind::GENERIC) {
+      single_index_buffer sb{{idx}};
+      auto const dtype_len = static_cast<uint32_t>(s->output_cvt.dtype_len);
+      decode_fixed_width_value(s,
+                               &sb,
+                               0,
+                               data_out + static_cast<size_t>(row) * dtype_len,
+                               s->setup.col.physical_type,
+                               dtype_len);
+    } else {
+      reinterpret_cast<value_t<kind_t>*>(data_out)[row] =
+        load_dict_value<kind_t, smem_t>(dict, dict_size, idx);
+    }
+  };
+
+  // A zero-width index stream holds no runs: every index is 0.
+  if (bits == 0) {
+    for (int rank = rank_begin + t; rank < rank_end; rank += nthreads) {
+      put(rank, 0);
+    }
+    return;
+  }
+
+  auto const value_width = static_cast<int>((bits + 7) / 8);
+  int64_t run_start      = 0;  // rank of the current run's first value
+  auto const* cur        = start;
+  while (run_start < rank_end and cur < end) {
+    // Every thread parses the same header, so the walk stays block-uniform.
+    uint32_t const header        = get_vlq32(cur, end);
+    uint8_t const* const payload = cur;
+    bool const is_literal        = (header & 1) != 0;
+    int64_t run_len;
+    if (is_literal) {
+      auto const groups = static_cast<int64_t>(header >> 1);
+      run_len           = groups * 8;
+      cur += groups * bits;
+    } else {
+      run_len = header >> 1;
+      cur += value_width;
+    }
+    auto const lo = static_cast<int>(cuda::std::max<int64_t>(run_start, rank_begin));
+    auto const hi = static_cast<int>(cuda::std::min<int64_t>(run_start + run_len, rank_end));
+    if (lo < hi) {
+      if (is_literal) {
+        int rank = lo + t;
+        if constexpr (kind_t != gather_kind::GENERIC) {
+          // Batches of `ilp` values per thread: all index loads, then all dictionary reads, then all
+          // stores, so a thread has `ilp` independent loads in flight instead of one.
+          using T         = value_t<kind_t>;
+          auto* const out = reinterpret_cast<T*>(data_out);
+          for (; rank + (ilp - 1) * nthreads < hi; rank += ilp * nthreads) {
+            uint32_t idx[ilp];
+            int row[ilp];
+            T value[ilp];
+#pragma unroll
+            for (int k = 0; k < ilp; ++k) {
+              auto const local = static_cast<uint32_t>(rank + k * nthreads - run_start);
+              idx[k]           = read_packed_index(payload, end, local, bits, mask);
+              row[k]           = row_of(rank + k * nthreads);
+            }
+#pragma unroll
+            for (int k = 0; k < ilp; ++k) {
+              value[k] = load_dict_value<kind_t, smem_t>(dict, dict_size, idx[k]);
+            }
+#pragma unroll
+            for (int k = 0; k < ilp; ++k) {
+              out[row[k]] = value[k];
+            }
+          }
+        }
+        for (; rank < hi; rank += nthreads) {
+          auto const local = static_cast<uint32_t>(rank - run_start);
+          put(rank, read_packed_index(payload, end, local, bits, mask));
+        }
+      } else {
+        uint32_t const idx = read_rle_index(payload, end, bits);
+        if constexpr (kind_t == gather_kind::GENERIC) {
+          for (int rank = lo + t; rank < hi; rank += nthreads) {
+            put(rank, idx);
+          }
+        } else {
+          // One dictionary read for the whole run.
+          auto const value = load_dict_value<kind_t, smem_t>(dict, dict_size, idx);
+          auto* const out  = reinterpret_cast<value_t<kind_t>*>(data_out);
+          for (int rank = lo + t; rank < hi; rank += nthreads) {
+            out[row_of(rank)] = value;
+          }
+        }
+      }
+    }
+    run_start += run_len;
+  }
+}
+
+}  // namespace dict_flat
+
+/**
+ * @brief Decodes one flat FIXED_WIDTH_DICT page with the whole block.
+ *
+ * Places values through the page's DICT_FLAT nz map, which `precompute_flat_nz_map` must have
+ * produced, along with the leaf column's null mask. Every thread of the block must call it.
+ *
+ * @tparam nthreads Threads in the block
+ * @param smem_dict Shared-memory dictionary buffer, or null to read dictionaries from global memory
+ * @param smem_dict_capacity Size of `smem_dict` in bytes
+ * @param staged_dict Global address of the dictionary held in `smem_dict`, updated on staging
+ */
+template <int nthreads>
+__device__ void decode_dict_flat_page(full_page_decode_state* const s,
+                                      PageInfo& page,
+                                      device_span<ColumnChunkDesc const> chunks,
+                                      size_t min_row,
+                                      size_t num_rows,
+                                      uint8_t* smem_dict,
+                                      int smem_dict_capacity,
+                                      uint8_t const*& staged_dict,
+                                      kernel_error::pointer error_code)
+{
+  auto const t = static_cast<int>(threadIdx.x);
+  // Every exit is block-uniform.
+  [&] {
+    [[maybe_unused]] null_count_back_copier _{s, t};
+    if (!setup_local_page_info(s,
+                               &page,
+                               chunks,
+                               min_row,
+                               num_rows,
+                               mask_filter{decode_kernel_mask::FIXED_WIDTH_DICT},
+                               page_processing_stage::DECODE)) {
+      return;
+    }
+
+    bool const process_nulls     = should_process_nulls(s);
+    uint32_t const* const nz_idx = page.nz_map->nz_idx;
+    // Negative only if the producer skipped the page, which `setup_local_page_info` rejects too.
+    int const nz_count = cuda::std::max(0, page.nz_map->nz_count);
+    // A page without nulls has the identity map: its rank is its row.
+    uint32_t const* const row_map = process_nulls ? nz_idx : nullptr;
+    int const first_row           = s->setup.first_row;
+    int const rank_begin =
+      row_map != nullptr
+        ? static_cast<int>(
+            cuda::std::lower_bound(row_map, row_map + nz_count, static_cast<uint32_t>(first_row)) -
+            row_map)
+        : cuda::std::min(first_row, nz_count);
+
+    auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
+    // Copy the page's dictionary into shared memory unless it is already there or too large.
+    auto const* const dict_base = s->stream.dict_base;
+    auto const dict_size        = s->stream.dict_size;
+    bool const use_smem = smem_dict != nullptr and s->setup.error == 0 and dict_size > 0 and
+                          dict_size <= smem_dict_capacity;
+    if (use_smem and dict_base != staged_dict) {
+      if ((reinterpret_cast<uintptr_t>(dict_base) % sizeof(uint32_t)) == 0) {
+        auto const* const src = reinterpret_cast<uint32_t const*>(dict_base);
+        auto* const dst       = reinterpret_cast<uint32_t*>(smem_dict);
+        for (int i = t; i < dict_size / 4; i += nthreads) {
+          dst[i] = src[i];
+        }
+        for (int i = (dict_size & ~3) + t; i < dict_size; i += nthreads) {
+          smem_dict[i] = dict_base[i];
+        }
+      } else {
+        for (int i = t; i < dict_size; i += nthreads) {
+          smem_dict[i] = dict_base[i];
+        }
+      }
+      staged_dict = dict_base;
+    }
+    __syncthreads();  // every thread has read `dict_base` and the staged copy is complete
+    if (t == 0) {
+      ni.null_count = process_nulls ? s->setup.num_rows - (nz_count - rank_begin) : 0;
+      if (use_smem) { s->stream.dict_base = smem_dict; }
+    }
+    __syncthreads();
+
+    if (s->setup.error == 0) {
+      using dict_flat::gather_kind;
+      auto decode = [&]<gather_kind kind_t>() {
+        if (use_smem) {
+          dict_flat::decode_page<nthreads, kind_t, true>(t, s, row_map, rank_begin, nz_count);
+        } else {
+          dict_flat::decode_page<nthreads, kind_t, false>(t, s, row_map, rank_begin, nz_count);
+        }
+      };
+      switch (dict_flat::select_gather_kind(s)) {
+        case gather_kind::W4_ALIGNED: decode.template operator()<gather_kind::W4_ALIGNED>(); break;
+        case gather_kind::W4_UNALIGNED:
+          decode.template operator()<gather_kind::W4_UNALIGNED>();
+          break;
+        case gather_kind::W8_ALIGNED: decode.template operator()<gather_kind::W8_ALIGNED>(); break;
+        case gather_kind::W8_UNALIGNED:
+          decode.template operator()<gather_kind::W8_UNALIGNED>();
+          break;
+        default: decode.template operator()<gather_kind::GENERIC>(); break;
+      }
+    }
+    __syncthreads();
+
+    if (t == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
+  }();
+  // The back-copier above reads the page state, which the next page's setup overwrites.
+  __syncthreads();
+}
+
+/**
+ * @brief Fused decode kernel for flat FIXED_WIDTH_DICT pages whose dictionary fits in shared memory.
+ *
+ * Each block decodes `pages_per_block` consecutive pages of `page_list`, one at a time, staging
+ * their dictionary in shared memory once per run of pages with the same dictionary.
+ *
+ * @param page_list Indices of the pages to decode, in page order
+ * @param smem_dict_capacity Size of the dynamic shared-memory dictionary buffer in bytes. A page
+ * whose dictionary is larger reads it from global memory.
+ * @param pages_per_block Pages of `page_list` each block decodes
+ */
+CUDF_KERNEL void __launch_bounds__(dict_flat::block_size)
+  decode_fixed_width_dict_flat_kernel(PageInfo* pages,
+                                      device_span<int32_t const> page_list,
+                                      device_span<ColumnChunkDesc const> chunks,
+                                      size_t min_row,
+                                      size_t num_rows,
+                                      cudf::device_span<bool const> page_mask,
+                                      int smem_dict_capacity,
+                                      int pages_per_block,
+                                      kernel_error::pointer error_code)
+{
+  __shared__ __align__(16) full_page_decode_state state_g;
+  extern __shared__ __align__(16) uint8_t smem_dict[];
+
+  // Global address of the dictionary held in `smem_dict`. Block-uniform.
+  uint8_t const* staged_dict = nullptr;
+
+  auto const first = static_cast<size_t>(cg::this_grid().block_rank()) * pages_per_block;
+  auto const last  = cuda::std::min(first + pages_per_block, page_list.size());
+  for (auto i = first; i < last; ++i) {
+    auto const page_idx = page_list[i];
+    if (page_mask.size() > 0 and not page_mask[page_idx]) { continue; }
+    decode_dict_flat_page<dict_flat::block_size>(&state_g,
+                                                 pages[page_idx],
+                                                 chunks,
+                                                 min_row,
+                                                 num_rows,
+                                                 smem_dict,
+                                                 smem_dict_capacity,
+                                                 staged_dict,
+                                                 error_code);
+  }
+}
+
+/**
+ * @brief Fused decode kernel for flat FIXED_WIDTH_DICT pages whose dictionary is too large for
+ * shared memory, one warp per page.
+ *
+ * @param page_list Indices of the pages to decode, one per block
+ */
+CUDF_KERNEL void __launch_bounds__(dict_flat::warp_block_size)
+  decode_fixed_width_dict_flat_warp_kernel(PageInfo* pages,
+                                           device_span<int32_t const> page_list,
+                                           device_span<ColumnChunkDesc const> chunks,
+                                           size_t min_row,
+                                           size_t num_rows,
+                                           cudf::device_span<bool const> page_mask,
+                                           kernel_error::pointer error_code)
+{
+  __shared__ __align__(16) full_page_decode_state state_g;
+
+  auto const page_idx = page_list[cg::this_grid().block_rank()];
+  if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
+  uint8_t const* staged_dict = nullptr;
+  decode_dict_flat_page<dict_flat::warp_block_size>(
+    &state_g, pages[page_idx], chunks, min_row, num_rows, nullptr, 0, staged_dict, error_code);
+}
+
 }  // anonymous namespace
 
 template <decode_kernel_mask mask>
@@ -1422,9 +1889,6 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
     case decode_kernel_mask::FIXED_WIDTH_NO_DICT_LIST:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_NO_DICT_LIST>{});
       break;
-    case decode_kernel_mask::FIXED_WIDTH_DICT:
-      launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT>{});
-      break;
     case decode_kernel_mask::FIXED_WIDTH_DICT_NESTED:
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::FIXED_WIDTH_DICT_NESTED>{});
       break;
@@ -1484,6 +1948,60 @@ void decode_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
       launch_kernel(int_tag_t<128>{}, kernel_tag_t<decode_kernel_mask::DICT_INT32>{});
       break;
     default: CUDF_EXPECTS(false, "Kernel type not handled by this function"); break;
+  }
+}
+
+/**
+ * @copydoc cudf::io::parquet::detail::decode_fixed_width_dict_page_data
+ */
+void decode_fixed_width_dict_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
+                                       cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                                       size_t num_rows,
+                                       size_t min_row,
+                                       cudf::device_span<bool const> page_mask,
+                                       cudf::device_span<int32_t const> staged_pages,
+                                       cudf::device_span<int32_t const> warp_pages,
+                                       size_t staged_dict_size,
+                                       kernel_error::pointer error_code,
+                                       cuda::stream_ref stream)
+{
+  if (not staged_pages.empty()) {
+    auto const smem_dict_capacity =
+      static_cast<int>(std::min(staged_dict_size, dict_flat_max_staged_dict_bytes));
+    int blocks_per_sm = 0;
+    CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm,
+                                                                decode_fixed_width_dict_flat_kernel,
+                                                                dict_flat::block_size,
+                                                                smem_dict_capacity));
+    auto const resident_blocks =
+      static_cast<size_t>(std::max(blocks_per_sm, 1)) * cudf::detail::num_multiprocessors();
+    // One page per block until the grid reaches `target_waves` waves; past that, consecutive pages
+    // share a block and so stage their dictionary once.
+    auto const pages_per_block =
+      static_cast<int>(std::clamp(staged_pages.size() / (resident_blocks * dict_flat::target_waves),
+                                  size_t{1},
+                                  size_t{dict_flat::max_pages_per_block}));
+    dim3 const dim_block(dict_flat::block_size, 1);
+    dim3 const dim_grid(cuda::ceil_div(staged_pages.size(), static_cast<size_t>(pages_per_block)),
+                        1);
+    decode_fixed_width_dict_flat_kernel<<<dim_grid, dim_block, smem_dict_capacity, stream.get()>>>(
+      pages.device_ptr(),
+      staged_pages,
+      chunks,
+      min_row,
+      num_rows,
+      page_mask,
+      smem_dict_capacity,
+      pages_per_block,
+      error_code);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  if (not warp_pages.empty()) {
+    dim3 const dim_block(dict_flat::warp_block_size, 1);
+    dim3 const dim_grid(warp_pages.size(), 1);  // one warp per page
+    decode_fixed_width_dict_flat_warp_kernel<<<dim_grid, dim_block, 0, stream.get()>>>(
+      pages.device_ptr(), warp_pages, chunks, min_row, num_rows, page_mask, error_code);
+    CUDF_CUDA_TRY(cudaGetLastError());
   }
 }
 

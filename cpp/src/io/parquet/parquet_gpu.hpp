@@ -346,7 +346,7 @@ struct PageNestingInfo {
  *
  * The nz map producer walks a page's definition levels once up front and precomputes a valid-rank
  * map, so that the decode kernel can place values without decoding levels
- * itself. For now, only the DELTA encodings have a consumer for the map. See
+ * itself. The DELTA encodings and flat FIXED_WIDTH_DICT pages have a consumer for the map. See
  * `classify_nz_map_kind` in reader_impl_chunking_utils.cuh.
  *
  * uint8_t to minimize the overhead in PageInfo
@@ -354,6 +354,9 @@ struct PageNestingInfo {
 enum class nz_map_kind : uint8_t {
   NONE       = 0,
   DELTA_FLAT = 1,
+  // Flat FIXED_WIDTH_DICT pages, decoded only by `decode_fixed_width_dict_page_data`. Unlike
+  // DELTA_FLAT, it does not depend on LIBCUDF_PARQUET_NZ_MAP: these pages have no other decoder.
+  DICT_FLAT = 2,
 };
 
 /**
@@ -468,6 +471,16 @@ struct PageInfo {
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_nz_map(nz_map_kind kind) const
   {
     return nz_map != nullptr && map_kind == kind;
+  }
+
+  /**
+   * @brief True when this page carries a flat nz map of any kind, which the producer computes.
+   *
+   * @return True if the page carries a DELTA_FLAT or DICT_FLAT nz map
+   */
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr bool has_flat_nz_map() const
+  {
+    return has_nz_map(nz_map_kind::DELTA_FLAT) || has_nz_map(nz_map_kind::DICT_FLAT);
   }
 };
 
@@ -1260,6 +1273,44 @@ void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
                             size_t num_rows,
                             int level_type_size,
                             cuda::stream_ref stream);
+
+/// Largest dictionary, in bytes, that the fused FIXED_WIDTH_DICT decoder stages in shared memory.
+/// Pages with a larger dictionary go to its one warp per page kernel.
+constexpr size_t dict_flat_max_staged_dict_bytes = 16 * 1024;
+
+/**
+ * @brief Launches the fused decoder for flat FIXED_WIDTH_DICT pages
+ *
+ * Pages with a small dictionary are decoded a few consecutive pages per block, with the dictionary
+ * staged in shared memory; pages with a larger one are decoded one warp per page, reading the
+ * dictionary from global memory. For each page the decoder walks the dictionary-index runs, unpacks
+ * each index and writes the dictionary value straight to its output row, placing values through the
+ * page's DICT_FLAT nz map rather than decoding definition levels. Must run after
+ * `precompute_flat_nz_map`.
+ *
+ * @param[in,out] pages All pages to be decoded
+ * @param[in] chunks All chunks to be decoded
+ * @param[in] num_rows Total number of rows to read
+ * @param[in] min_row Minimum number of rows to read
+ * @param[in] page_mask Boolean vector indicating which pages need to be decoded
+ * @param[in] staged_pages Indices of the DICT_FLAT pages whose dictionary is staged in shared
+ * memory, in page order
+ * @param[in] warp_pages Indices of the other DICT_FLAT pages, decoded one warp per page
+ * @param[in] staged_dict_size Largest dictionary of `staged_pages` in bytes, which sizes the
+ * shared-memory buffer
+ * @param[out] error_code Error code for kernel failures
+ * @param[in] stream CUDA stream to use, ordered after the nz map producer
+ */
+void decode_fixed_width_dict_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
+                                       cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                                       size_t num_rows,
+                                       size_t min_row,
+                                       cudf::device_span<bool const> page_mask,
+                                       cudf::device_span<int32_t const> staged_pages,
+                                       cudf::device_span<int32_t const> warp_pages,
+                                       size_t staged_dict_size,
+                                       kernel_error::pointer error_code,
+                                       cuda::stream_ref stream);
 
 /**
  * @brief Fills output offset entries for pruned string and list pages

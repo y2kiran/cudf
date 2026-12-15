@@ -309,8 +309,9 @@ void reader_impl::allocate_level_decode_space()
 
   std::vector<size_t> def_level_sizes(num_pages);
   std::vector<size_t> rep_level_sizes(num_pages);
-  // Each page's flat valid-rank map size, only needed with the nz map on.
-  std::vector<size_t> rank_map_sizes(_nz_map_enabled ? num_pages : 0);
+  // Each page's flat valid-rank map size. Flat FIXED_WIDTH_DICT pages are mapped even with the nz
+  // map flag off.
+  std::vector<size_t> rank_map_sizes(num_pages);
 
   // Size the level buffers and the nz map scratch in one walk over the pages, and hand them out in
   // a second.
@@ -339,7 +340,7 @@ void reader_impl::allocate_level_decode_space()
 
     auto const& chunk = pass.chunks[page.chunk_idx];
     // A masked-out page is never classified, so it is never selected and never allocated for.
-    if (_nz_map_enabled) { page.map_kind = classify_nz_map_kind(page, chunk); }
+    page.map_kind = classify_nz_map_kind(page, chunk, _nz_map_enabled);
 
     compute_page_level_decode_sizes(page,
                                     chunk,
@@ -351,7 +352,7 @@ void reader_impl::allocate_level_decode_space()
 
     total_memory_size += def_level_sizes[idx] + rep_level_sizes[idx];
 
-    if (page.map_kind == nz_map_kind::DELTA_FLAT) {
+    if (page.map_kind == nz_map_kind::DELTA_FLAT or page.map_kind == nz_map_kind::DICT_FLAT) {
       // `compute_nz_map_sizes` includes this size in the pass read limit. A page outside the row
       // range gets no map; `precompute_flat_nz_map` sees `def == nullptr` there and reports a zero
       // count.
@@ -388,7 +389,7 @@ void reader_impl::allocate_level_decode_space()
       // A page with an empty map (required, or outside the row range) gets a null `nz_idx`, which
       // the DELTA decode kernels treat as the identity.
       state.nz_idx = nullptr;
-      if (page.map_kind == nz_map_kind::DELTA_FLAT and rank_map_sizes[idx] != 0) {
+      if (rank_map_sizes[idx] != 0) {
         state.nz_idx = reinterpret_cast<uint32_t*>(rank_map_ptr);
         rank_map_ptr += rank_map_sizes[idx];
       }

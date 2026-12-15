@@ -293,6 +293,7 @@ cuda::device_buffer<size_t> compute_level_decode_sizes(device_span<ColumnChunkDe
  * @param pages List of page information
  * @param skip_rows Starting row for the pass
  * @param num_rows Number of rows to read in the pass
+ * @param map_delta_pages Whether DELTA pages get a map (LIBCUDF_PARQUET_NZ_MAP)
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource to use for allocating the returned device_buffer
  * @returns For each page, the nz map scratch size in bytes of that page and the earlier pages in
@@ -302,6 +303,7 @@ cuda::device_buffer<size_t> compute_nz_map_sizes(device_span<ColumnChunkDesc con
                                                  device_span<PageInfo const> pages,
                                                  size_t skip_rows,
                                                  size_t num_rows,
+                                                 bool map_delta_pages,
                                                  cuda::stream_ref stream,
                                                  cudf::memory_resources mr);
 
@@ -886,11 +888,20 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
  *
  * @param page Page to classify
  * @param chunk Column chunk the page belongs to
+ * @param map_delta_pages Whether DELTA pages get a map (LIBCUDF_PARQUET_NZ_MAP)
  * @return The page's nz map kind, or `NONE` if no consumer can decode it
  */
 [[nodiscard]] CUDF_HOST_DEVICE inline nz_map_kind classify_nz_map_kind(PageInfo const& page,
-                                                                       ColumnChunkDesc const& chunk)
+                                                                       ColumnChunkDesc const& chunk,
+                                                                       bool map_delta_pages)
 {
+  // Flat FIXED_WIDTH_DICT pages are decoded only by the nz map consumer, so they always get a map.
+  // The mask is only assigned to flat columns, which matches the flatness test below.
+  if (BitAnd(page.kernel_mask, decode_kernel_mask::FIXED_WIDTH_DICT) != 0) {
+    return nz_map_kind::DICT_FLAT;
+  }
+  if (!map_delta_pages) { return nz_map_kind::NONE; }
+
   // The encodings with an nz map consumer.
   bool const has_consumer = BitAnd(page.kernel_mask,
                                    BitOr(decode_kernel_mask::DELTA_BINARY,

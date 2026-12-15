@@ -86,7 +86,7 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   int const page_idx = blockIdx.x;
   int const t        = block.thread_rank();
   PageInfo* const pp = &pages[page_idx];
-  if (!pp->has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (!pp->has_flat_nz_map()) { return; }
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
 
   if (t == 0) {

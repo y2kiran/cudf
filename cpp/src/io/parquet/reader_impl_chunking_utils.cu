@@ -953,12 +953,13 @@ struct compute_page_nz_map_size {
   cudf::device_span<ColumnChunkDesc const> chunks;
   size_t skip_rows;
   size_t num_rows;
+  bool map_delta_pages;
 
   __device__ size_t operator()(PageInfo const& page) const
   {
     if (page.flags & PAGEINFO_FLAGS_DICTIONARY) { return 0; }
     auto const& chunk = chunks[page.chunk_idx];
-    if (classify_nz_map_kind(page, chunk) == nz_map_kind::NONE) { return 0; }
+    if (classify_nz_map_kind(page, chunk, map_delta_pages) == nz_map_kind::NONE) { return 0; }
     return sizeof(page_nz_map) + compute_page_rank_map_size(page, chunk, skip_rows, num_rows);
   }
 };
@@ -1019,11 +1020,12 @@ cuda::device_buffer<size_t> compute_nz_map_sizes(device_span<ColumnChunkDesc con
                                                  device_span<PageInfo const> pages,
                                                  size_t skip_rows,
                                                  size_t num_rows,
+                                                 bool map_delta_pages,
                                                  cuda::stream_ref stream,
                                                  cudf::memory_resources mr)
 {
   return scan_page_costs_by_column(
-    pages, compute_page_nz_map_size{chunks, skip_rows, num_rows}, stream, mr);
+    pages, compute_page_nz_map_size{chunks, skip_rows, num_rows, map_delta_pages}, stream, mr);
 }
 
 row_group_pass_data compute_row_group_passes(std::span<row_group_size_info const> row_group_sizes,
