@@ -895,9 +895,10 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
                                                                        ColumnChunkDesc const& chunk,
                                                                        bool map_delta_pages)
 {
-  // Flat FIXED_WIDTH_DICT pages are decoded only by the nz map consumer, so they always get a map.
-  // The mask is only assigned to flat columns, which matches the flatness test below.
-  if (BitAnd(page.kernel_mask, decode_kernel_mask::FIXED_WIDTH_DICT) != 0) {
+  // Flat FIXED_WIDTH_DICT and STRING_DICT pages are decoded only by nz map consumers, so they always
+  // get a map. The masks are only assigned to flat columns, which matches the flatness test below.
+  if (BitAnd(page.kernel_mask,
+             BitOr(decode_kernel_mask::FIXED_WIDTH_DICT, decode_kernel_mask::STRING_DICT)) != 0) {
     return nz_map_kind::DICT_FLAT;
   }
   if (!map_delta_pages) { return nz_map_kind::NONE; }

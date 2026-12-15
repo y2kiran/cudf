@@ -221,7 +221,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // Each launcher passes its encoding's mapped bit to both kernels, so the consumer's launch and
   // the level-decoding kernel's per-page skip agree, and no page is decoded by neither.
   auto has_flat_nz_map               = false;
-  // Flat FIXED_WIDTH_DICT pages always carry a map; their only decoder consumes it.
+  // Flat FIXED_WIDTH_DICT and STRING_DICT pages always carry a map; their only decoders consume it.
   auto has_dict_nz_map               = false;
   std::uint32_t mapped_kernel_mask   = 0;
   std::uint32_t unmapped_kernel_mask = 0;
@@ -233,11 +233,13 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
       static_cast<std::uint32_t>(page.kernel_mask);
   });
   auto const run_nz_map_producer = has_flat_nz_map || has_dict_nz_map;
-  // Page lists of the fused FIXED_WIDTH_DICT decoder: pages whose dictionary it stages in shared
-  // memory, then those it decodes one warp per page. Pinned on the host and kept until the sync
-  // after decoding, since the copy reads the host buffer when it runs.
+  // Page lists of the fused dictionary decoders: FIXED_WIDTH_DICT pages whose dictionary is staged
+  // in shared memory, then those decoded one warp per page, then STRING_DICT pages. Pinned on the
+  // host and kept until the sync after decoding, since the copy reads the host buffer when it runs.
   cudf::detail::hostdevice_vector<int32_t> dict_flat_pages;
   size_t num_staged_dict_pages = 0;
+  size_t num_warp_dict_pages   = 0;
+  size_t num_string_dict_pages = 0;
   size_t staged_dict_size      = 0;
   if (has_dict_nz_map) {
     std::vector<size_t> chunk_dict_sizes(pass.chunks.size(), 0);
@@ -249,9 +251,14 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     });
     std::vector<int32_t> staged_pages;
     std::vector<int32_t> warp_pages;
+    std::vector<int32_t> string_pages;
     for (size_t idx = 0; idx < subpass.pages.size(); ++idx) {
       auto const& page = subpass.pages[idx];
       if (not page.has_nz_map(nz_map_kind::DICT_FLAT)) { continue; }
+      if (BitAnd(page.kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
+        string_pages.push_back(static_cast<int32_t>(idx));
+        continue;
+      }
       auto const dict_size = chunk_dict_sizes[page.chunk_idx];
       if (dict_size <= dict_flat_max_staged_dict_bytes) {
         staged_pages.push_back(static_cast<int32_t>(idx));
@@ -261,10 +268,15 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
       }
     }
     num_staged_dict_pages = staged_pages.size();
+    num_warp_dict_pages   = warp_pages.size();
+    num_string_dict_pages = string_pages.size();
     dict_flat_pages       = cudf::detail::hostdevice_vector<int32_t>(
-      staged_pages.size() + warp_pages.size(), _stream, _mr.as_temporary());
-    std::copy(staged_pages.begin(), staged_pages.end(), dict_flat_pages.begin());
-    std::copy(warp_pages.begin(), warp_pages.end(), dict_flat_pages.begin() + num_staged_dict_pages);
+      num_staged_dict_pages + num_warp_dict_pages + num_string_dict_pages,
+      _stream,
+      _mr.as_temporary());
+    auto out = std::copy(staged_pages.begin(), staged_pages.end(), dict_flat_pages.begin());
+    out      = std::copy(warp_pages.begin(), warp_pages.end(), out);
+    std::copy(string_pages.begin(), string_pages.end(), out);
     dict_flat_pages.host_to_device_async(_stream);
   }
 
@@ -288,7 +300,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
 
   // Each consumer gets a stream forked from the producer's, so it runs after the producer while the
   // consumers overlap with each other and with the level-decoding kernels.
-  constexpr std::size_t num_consumers = 4;
+  constexpr std::size_t num_consumers = 5;
   auto const consumer_streams         = run_nz_map_producer
                                           ? cudf::detail::fork_streams(nz_map_stream, num_consumers)
                                           : std::vector<cuda::stream_ref>(num_consumers, _stream);
@@ -296,6 +308,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   auto const delta_consumer_stream    = consumer_streams[1];
   auto const dba_consumer_stream      = consumer_streams[2];
   auto const dict_consumer_stream     = consumer_streams[3];
+  auto const str_dict_consumer_stream = consumer_streams[4];
 
   int s_idx = 0;
 
@@ -328,9 +341,21 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
     decode_data(decode_kernel_mask::STRING_LIST);
   }
 
-  // launch string decoder for dictionary encoded flat columns
+  // launch the fused string decoder for dictionary encoded flat columns. It reads the nz map, so it
+  // runs on a consumer stream ordered after the producer.
   if (BitAnd(kernel_mask, decode_kernel_mask::STRING_DICT) != 0) {
-    decode_data(decode_kernel_mask::STRING_DICT);
+    decode_string_dict_page_data(
+      subpass.pages,
+      pass.chunks,
+      num_rows,
+      skip_rows,
+      subpass_page_mask_span(),
+      cudf::device_span<int32_t const>(
+        dict_flat_pages.device_ptr() + num_staged_dict_pages + num_warp_dict_pages,
+        num_string_dict_pages),
+      initial_str_offsets,
+      error_code.data(),
+      str_dict_consumer_stream);
   }
 
   // launch string decoder for dictionary encoded nested columns
@@ -490,7 +515,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
                                                                        num_staged_dict_pages),
                                       cudf::device_span<int32_t const>(
                                         dict_flat_pages.device_ptr() + num_staged_dict_pages,
-                                        dict_flat_pages.size() - num_staged_dict_pages),
+                                        num_warp_dict_pages),
                                       staged_dict_size,
                                       error_code.data(),
                                       dict_consumer_stream);
