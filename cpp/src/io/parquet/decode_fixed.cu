@@ -1842,6 +1842,8 @@ constexpr int batch_size = block_size * items_per_thread;
 /// Output words of the owner map, which tells each output word of a batch the string under its first
 /// byte. A batch whose characters span more words finds that string by binary search instead.
 constexpr int owner_map_words = 1408;
+/// Most runs of a batch's run table. A batch with more ends early.
+constexpr int max_batch_runs = 256;
 /// Blocks per SM the kernel is built for. Registers and shared memory are both sized for it.
 constexpr int min_blocks_per_sm = 8;
 
@@ -1852,6 +1854,7 @@ constexpr int min_blocks_per_sm = 8;
  * and needs no synchronization.
  */
 struct run_cursor {
+  uint8_t const* cur_begin;  ///< Start of the index stream
   uint8_t const* cur;      ///< Next run header
   uint8_t const* end;      ///< End of the index stream
   uint8_t const* payload;  ///< Packed data of the current literal run
@@ -1883,39 +1886,146 @@ struct run_cursor {
   }
 };
 
+/// Bit of a run table start marking a bit-packed run.
+constexpr uint32_t literal_run_flag = 0x8000'0000u;
+
 /**
- * @brief Writes the dictionary indices of ranks `[begin, end)` to `idx_buf[0, end - begin)`.
+ * @brief The runs of a batch's dictionary indices, parsed once by one thread for the whole block.
  *
- * Ranks only increase from call to call, so the cursor never moves back. Ranks past a truncated
- * stream get index 0.
+ * Entry `j` holds the start rank of a run (with `literal_run_flag` set for a bit-packed run) and
+ * either the offset of its packed data from the index stream's start or its repeated index.
  */
-__device__ void fill_indices(int t, run_cursor& rc, uint32_t* idx_buf, int begin, int end)
+struct run_table {
+  uint32_t start[max_batch_runs];
+  uint32_t value[max_batch_runs];
+  int num_runs;   ///< Entries filled
+  int covered;    ///< Ranks below this have a run in the table
+  int batch_end;  ///< One past the last rank of the batch
+};
+
+/**
+ * @brief Parses the runs holding ranks `[begin, end)` into `table`. Called by one thread.
+ *
+ * The batch ends early if the table fills up. Ranks past a truncated stream get no run.
+ */
+__device__ void build_run_table(run_cursor& rc, run_table& table, int begin, int end)
 {
-  int pos = begin;
-  if (rc.bits != 0) {
-    while (pos < end) {
-      if (rc.run_end <= pos) {
-        if (not rc.next()) { break; }
-        continue;
-      }
-      // The run starts at or before `pos`: every earlier run ended there or before.
-      int const hi = static_cast<int>(cuda::std::min<int64_t>(rc.run_end, end));
-      if (rc.is_literal) {
-        for (int r = pos + t; r < hi; r += block_size) {
-          idx_buf[r - begin] = dict_flat::read_packed_index(
-            rc.payload, rc.end, static_cast<uint32_t>(r - rc.run_start), rc.bits, rc.mask);
-        }
+  int num_runs = 0;
+  int covered  = begin;
+  while (covered < end) {
+    if (rc.run_end <= covered) {
+      if (not rc.next()) { break; }
+      continue;
+    }
+    if (num_runs == max_batch_runs) {
+      end = covered;
+      break;
+    }
+    table.start[num_runs] =
+      static_cast<uint32_t>(rc.run_start) | (rc.is_literal ? literal_run_flag : 0u);
+    table.value[num_runs] = rc.is_literal ? static_cast<uint32_t>(rc.payload - rc.cur_begin)
+                                          : rc.rle_value;
+    ++num_runs;
+    covered = static_cast<int>(cuda::std::min<int64_t>(rc.run_end, end));
+  }
+  table.num_runs  = num_runs;
+  table.covered   = covered;
+  table.batch_end = end;
+}
+
+/**
+ * @brief Returns `width` (at most 32) bits starting `bit` bits into `payload`, in the low bits.
+ *
+ * Uses aligned, read-only 8-byte loads like `dict_flat::read_packed_index`. Bytes past `end` read as
+ * 0.
+ */
+__device__ __forceinline__ uint32_t read_bits(uint8_t const* payload,
+                                              uint8_t const* end,
+                                              uint64_t bit,
+                                              uint32_t width)
+{
+  auto const byte_addr = reinterpret_cast<uintptr_t>(payload + (bit >> 3));
+  auto const word      = byte_addr & ~uintptr_t{sizeof(uint64_t) - 1};
+  auto const end_addr  = reinterpret_cast<uintptr_t>(end);
+  if (word >= end_addr) { return 0; }
+  auto const shift = static_cast<uint32_t>((byte_addr - word) * 8 + (bit & 7));
+  uint64_t value   = __ldg(reinterpret_cast<unsigned long long const*>(word)) >> shift;
+  if (shift + width > 64 and word + sizeof(uint64_t) < end_addr) {
+    value |= static_cast<uint64_t>(
+               __ldg(reinterpret_cast<unsigned long long const*>(word + sizeof(uint64_t))))
+             << (64 - shift);
+  }
+  return static_cast<uint32_t>(value);
+}
+
+/**
+ * @brief Decodes the dictionary indices of `count` consecutive ranks from `first`, through the
+ * batch's run table.
+ *
+ * Ranks the table does not cover get index 0.
+ */
+template <int count>
+__device__ __forceinline__ void lookup_indices(run_table const& table,
+                                               uint8_t const* data_start,
+                                               uint8_t const* data_end,
+                                               uint32_t bits,
+                                               uint32_t mask,
+                                               int first,
+                                               int last,
+                                               uint32_t (&idx)[count])
+{
+  int const num_runs = table.num_runs;
+  int const covered  = table.covered;
+  auto start_of      = [&](int j) { return static_cast<int>(table.start[j] & ~literal_run_flag); };
+  // The last run starting at or before `first`.
+  int j = 0;
+  if (first < covered) {
+    int lo = 0;
+    int hi = num_runs;
+    while (hi - lo > 1) {
+      int const mid = (lo + hi) / 2;
+      if (start_of(mid) <= first) {
+        lo = mid;
       } else {
-        for (int r = pos + t; r < hi; r += block_size) {
-          idx_buf[r - begin] = rc.rle_value;
-        }
+        hi = mid;
       }
-      pos = hi;
+    }
+    j = lo;
+  }
+  // All `count` ranks in one bit-packed run of narrow indices: one load unpacks them all.
+  if (first < covered and bits * count <= 32) {
+    int const run_end = j + 1 < num_runs ? start_of(j + 1) : covered;
+    auto const start  = table.start[j];
+    if ((start & literal_run_flag) != 0 and first + count <= cuda::std::min(run_end, last)) {
+      auto const packed = read_bits(data_start + table.value[j],
+                                    data_end,
+                                    static_cast<uint64_t>(first - start_of(j)) * bits,
+                                    bits * count);
+#pragma unroll
+      for (int k = 0; k < count; ++k) {
+        idx[k] = (packed >> (k * bits)) & mask;
+      }
+      return;
     }
   }
-  // A zero-width stream holds no runs: every index is 0.
-  for (int r = pos + t; r < end; r += block_size) {
-    idx_buf[r - begin] = 0;
+#pragma unroll
+  for (int k = 0; k < count; ++k) {
+    int const r = first + k;
+    idx[k]      = 0;
+    if (r < last and r < covered) {
+      while (j + 1 < num_runs and start_of(j + 1) <= r) {
+        ++j;
+      }
+      auto const start = table.start[j];
+      auto const value = table.value[j];
+      idx[k]           = (start & literal_run_flag) != 0
+                           ? dict_flat::read_packed_index(data_start + value,
+                                                data_end,
+                                                static_cast<uint32_t>(r - start_of(j)),
+                                                bits,
+                                                mask)
+                           : value;
+    }
   }
 }
 
@@ -2052,7 +2162,7 @@ CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_pe
 
   __shared__ __align__(16) full_page_decode_state state_g;
   __shared__ typename block_scan::TempStorage scan_storage;
-  __shared__ uint32_t idx_buf[batch_size];
+  __shared__ dict_str::run_table runs;
   __shared__ size_type str_off[batch_size + 1];
   __shared__ uint32_t str_src[batch_size];
   __shared__ uint16_t owner[dict_str::owner_map_words];
@@ -2109,7 +2219,9 @@ CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_pe
     auto const dict_entries =
       static_cast<uint32_t>(s->stream.dict_size) / static_cast<uint32_t>(sizeof(string_index_pair));
     auto const bits = static_cast<uint32_t>(s->stream.dict_bits);
+    // Only thread 0 advances the cursor.
     dict_str::run_cursor rc{s->stream.data_start,
+                            s->stream.data_start,
                             s->stream.data_end,
                             nullptr,
                             0,
@@ -2120,10 +2232,32 @@ CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_pe
                             false};
 
     size_t batch_off = 0;  // offset of the batch's characters from the page's first
-    for (int b = rank_begin; b < nz_count; b += batch_size) {
-      int const n = cuda::std::min(int{batch_size}, nz_count - b);
-      dict_str::fill_indices(t, rc, idx_buf, b, b + n);
+    auto const mask = bits >= 32 ? ~uint32_t{0} : (uint32_t{1} << bits) - 1;
+    for (int b = rank_begin; b < nz_count;) {
+      int const want_end = b + cuda::std::min(int{batch_size}, nz_count - b);
+      if (t == 0) {
+        if (bits == 0) {
+          // A zero-width stream holds no runs: every index is 0.
+          runs.num_runs  = 0;
+          runs.covered   = b;
+          runs.batch_end = want_end;
+        } else {
+          dict_str::build_run_table(rc, runs, b, want_end);
+        }
+      }
       __syncthreads();
+      int const batch_end = runs.batch_end;
+      int const n         = batch_end - b;
+
+      uint32_t idx[items_per_thread];
+      dict_str::lookup_indices(runs,
+                               s->stream.data_start,
+                               s->stream.data_end,
+                               bits,
+                               mask,
+                               b + t * items_per_thread,
+                               batch_end,
+                               idx);
 
       size_type len[items_per_thread];
       char const* src[items_per_thread];
@@ -2133,9 +2267,8 @@ CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_pe
         len[k]      = 0;
         src[k]      = nullptr;
         if (i < n) {
-          auto const idx = idx_buf[i];
-          if (idx < dict_entries) {
-            auto const entry = dict[idx];
+          if (idx[k] < dict_entries) {
+            auto const entry = dict[idx[k]];
             src[k]           = entry.first;
             len[k]           = entry.second;
           }
@@ -2183,9 +2316,10 @@ CUDF_KERNEL void __launch_bounds__(dict_str::block_size, dict_str::min_blocks_pe
                            n,
                            batch_total);
       batch_off += static_cast<size_t>(batch_total);
-      // The next batch's `fill_indices` writes only `idx_buf`, which every thread finished reading
-      // before the scan's barrier; the barrier after it orders the reuse of the scan storage,
-      // `str_off`, `str_src` and `owner`.
+      b = batch_end;
+      // The next batch's run table is written only after every thread has read this one, before the
+      // scan's barrier; the barrier after it orders the reuse of the scan storage, `str_off`,
+      // `str_src` and `owner`.
     }
 
     // Null rows after the last value.

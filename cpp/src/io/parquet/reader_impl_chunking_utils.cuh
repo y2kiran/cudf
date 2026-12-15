@@ -9,6 +9,7 @@
 #include "cudf/types.hpp"
 #include "io/comp/decompression.hpp"
 #include "reader_impl_chunking.hpp"
+#include "timestamp_utils.cuh"
 
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
@@ -913,7 +914,13 @@ CUDF_HOST_DEVICE inline void compute_page_level_decode_sizes(PageInfo const& pag
   // Only flat (depth-1, non-repeated) columns have a consumer today. Lists and structs of delta
   // leaves keep decoding their own levels.
   bool const is_flat = chunk.max_level[level_type::REPETITION] == 0 && chunk.max_nesting_depth <= 1;
-  return is_flat ? nz_map_kind::DELTA_FLAT : nz_map_kind::NONE;
+  // The DELTA_BINARY nz map consumer stores raw values. INT64 timestamps that need rescaling (with
+  // overflow detection) keep decoding their own levels in `decode_delta_binary_kernel`.
+  bool const needs_ts_scale =
+    BitAnd(page.kernel_mask, decode_kernel_mask::DELTA_BINARY) != 0 &&
+    chunk.physical_type == Type::INT64 && chunk.ts_clock_rate != 0 &&
+    calc_timestamp_scale(chunk.logical_type, chunk.ts_clock_rate) != 0;
+  return is_flat && !needs_ts_scale ? nz_map_kind::DELTA_FLAT : nz_map_kind::NONE;
 }
 
 /**
