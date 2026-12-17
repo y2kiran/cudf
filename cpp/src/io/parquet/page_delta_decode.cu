@@ -1183,8 +1183,15 @@ struct rank_map_output {
     } else if constexpr (Width == sizeof(int32_t)) {
       *reinterpret_cast<int32_t*>(dst) = static_cast<int32_t>(value);
     } else {
-      store_delta_binary_value(
-        dst, static_cast<zigzag128_t>(value), dtype_len, dtype_len_in, is_decimal);
+      // `classify_nz_map_kind` keeps INT64 timestamps that need rescaling off the nz map, so values
+      // here are stored unscaled and cannot overflow.
+      store_delta_binary_value(dst,
+                               static_cast<zigzag128_t>(value),
+                               dtype_len,
+                               dtype_len_in,
+                               is_decimal,
+                               0,
+                               cudf::io::overflow_policy::WRAP);
     }
   }
 
