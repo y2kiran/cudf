@@ -1280,6 +1280,11 @@ void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
 /// Pages with a larger dictionary go to its one warp per page kernel.
 constexpr size_t dict_flat_max_staged_dict_bytes = 16 * 1024;
 
+/// Largest dictionary, in bytes, of the staged FIXED_WIDTH_DICT pages launched on their own. Sizing
+/// their shared memory for small dictionaries, instead of the largest staged one, raises their
+/// occupancy.
+constexpr size_t dict_flat_small_staged_dict_bytes = 4 * 1024;
+
 /**
  * @brief Launches the fused decoder for flat FIXED_WIDTH_DICT pages
  *

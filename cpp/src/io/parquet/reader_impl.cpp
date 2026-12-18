@@ -234,13 +234,16 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   });
   auto const run_nz_map_producer = has_flat_nz_map || has_dict_nz_map;
   // Page lists of the fused dictionary decoders: FIXED_WIDTH_DICT pages whose dictionary is staged
-  // in shared memory, then those decoded one warp per page, then STRING_DICT pages. Pinned on the
-  // host and kept until the sync after decoding, since the copy reads the host buffer when it runs.
+  // in shared memory, those with small dictionaries first, then those decoded one warp per page,
+  // then STRING_DICT pages. Pinned on the host and kept until the sync after decoding, since the
+  // copy reads the host buffer when it runs.
   cudf::detail::hostdevice_vector<int32_t> dict_flat_pages;
-  size_t num_staged_dict_pages = 0;
-  size_t num_warp_dict_pages   = 0;
-  size_t num_string_dict_pages = 0;
-  size_t staged_dict_size      = 0;
+  size_t num_small_staged_dict_pages = 0;
+  size_t num_staged_dict_pages       = 0;  // including the small ones
+  size_t num_warp_dict_pages         = 0;
+  size_t num_string_dict_pages       = 0;
+  size_t small_staged_dict_size      = 0;
+  size_t staged_dict_size            = 0;
   if (has_dict_nz_map) {
     std::vector<size_t> chunk_dict_sizes(pass.chunks.size(), 0);
     std::for_each(pass.pages.begin(), pass.pages.end(), [&](PageInfo const& page) {
@@ -249,6 +252,7 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
           chunk_dict_sizes[page.chunk_idx], static_cast<size_t>(page.uncompressed_page_size));
       }
     });
+    std::vector<int32_t> small_staged_pages;
     std::vector<int32_t> staged_pages;
     std::vector<int32_t> warp_pages;
     std::vector<int32_t> string_pages;
@@ -260,22 +264,28 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
         continue;
       }
       auto const dict_size = chunk_dict_sizes[page.chunk_idx];
-      if (dict_size <= dict_flat_max_staged_dict_bytes) {
+      if (dict_size <= dict_flat_small_staged_dict_bytes) {
+        small_staged_pages.push_back(static_cast<int32_t>(idx));
+        small_staged_dict_size = std::max(small_staged_dict_size, dict_size);
+      } else if (dict_size <= dict_flat_max_staged_dict_bytes) {
         staged_pages.push_back(static_cast<int32_t>(idx));
         staged_dict_size = std::max(staged_dict_size, dict_size);
       } else {
         warp_pages.push_back(static_cast<int32_t>(idx));
       }
     }
-    num_staged_dict_pages = staged_pages.size();
-    num_warp_dict_pages   = warp_pages.size();
-    num_string_dict_pages = string_pages.size();
-    dict_flat_pages       = cudf::detail::hostdevice_vector<int32_t>(
+    num_small_staged_dict_pages = small_staged_pages.size();
+    num_staged_dict_pages       = num_small_staged_dict_pages + staged_pages.size();
+    num_warp_dict_pages         = warp_pages.size();
+    num_string_dict_pages       = string_pages.size();
+    dict_flat_pages             = cudf::detail::hostdevice_vector<int32_t>(
       num_staged_dict_pages + num_warp_dict_pages + num_string_dict_pages,
       _stream,
       _mr.as_temporary());
-    auto out = std::copy(staged_pages.begin(), staged_pages.end(), dict_flat_pages.begin());
-    out      = std::copy(warp_pages.begin(), warp_pages.end(), out);
+    auto out =
+      std::copy(small_staged_pages.begin(), small_staged_pages.end(), dict_flat_pages.begin());
+    out = std::copy(staged_pages.begin(), staged_pages.end(), out);
+    out = std::copy(warp_pages.begin(), warp_pages.end(), out);
     std::copy(string_pages.begin(), string_pages.end(), out);
     dict_flat_pages.host_to_device_async(_stream);
   }
@@ -506,19 +516,34 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   // launch the fused fixed width dictionary decoder for flat columns. It reads the nz map, so it
   // runs on a consumer stream ordered after the producer.
   if (BitAnd(kernel_mask, decode_kernel_mask::FIXED_WIDTH_DICT) != 0) {
+    // Pages with small dictionaries are launched on their own, so their shared memory is sized for
+    // their own largest dictionary rather than the largest of all staged pages, which raises their
+    // occupancy. The warp pages go with them.
     decode_fixed_width_dict_page_data(subpass.pages,
                                       pass.chunks,
                                       num_rows,
                                       skip_rows,
                                       subpass_page_mask_span(),
                                       cudf::device_span<int32_t const>(dict_flat_pages.device_ptr(),
-                                                                       num_staged_dict_pages),
+                                                                       num_small_staged_dict_pages),
                                       cudf::device_span<int32_t const>(
                                         dict_flat_pages.device_ptr() + num_staged_dict_pages,
                                         num_warp_dict_pages),
-                                      staged_dict_size,
+                                      small_staged_dict_size,
                                       error_code.data(),
                                       dict_consumer_stream);
+    decode_fixed_width_dict_page_data(
+      subpass.pages,
+      pass.chunks,
+      num_rows,
+      skip_rows,
+      subpass_page_mask_span(),
+      cudf::device_span<int32_t const>(dict_flat_pages.device_ptr() + num_small_staged_dict_pages,
+                                       num_staged_dict_pages - num_small_staged_dict_pages),
+      cudf::device_span<int32_t const>(),
+      staged_dict_size,
+      error_code.data(),
+      dict_consumer_stream);
   }
 
   // launch fixed width type decoder with dictionaries for lists
